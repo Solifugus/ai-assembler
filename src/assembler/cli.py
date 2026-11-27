@@ -1,4 +1,4 @@
-"""Command line: `assembler serve | stages | check`."""
+"""Command line: `assembler serve | stages | check | migrate | mcp`."""
 
 import asyncio
 from pathlib import Path
@@ -7,6 +7,7 @@ import typer
 import uvicorn
 
 from assembler import log
+from assembler.db import Database
 from assembler.pipeline.gates import run_gate
 from assembler.pipeline.stages import load_curriculum
 from assembler.settings import get_settings
@@ -64,6 +65,36 @@ def check(
         typer.echo(f"{'PASS' if c.passed else 'FAIL'}  {c.description}")
     typer.echo(f"gate {'passed' if result.passed else 'failed'}: {found.title}")
     raise typer.Exit(0 if result.passed else 1)
+
+
+@app.command()
+def migrate() -> None:
+    """Apply pending SQL migrations to the configured Postgres."""
+    log.configure()
+    settings = get_settings()
+
+    async def go() -> list[str]:
+        db = Database(settings.database_url, settings.migrations_dir)
+        await db.open()
+        try:
+            return await db.migrate()
+        finally:
+            await db.close()
+
+    applied = asyncio.run(go())
+    names = ": " + ", ".join(applied) if applied else ""
+    typer.echo(f"applied {len(applied)} migration(s){names}")
+
+
+@app.command()
+def mcp() -> None:
+    """Serve the assembler's tools over MCP on stdio (for an editor or agent on this machine)."""
+    from assembler.mcp import build_mcp_server
+    from assembler.service import Assembler
+
+    log.configure()  # stderr; stdout belongs to the protocol
+    server = build_mcp_server(Assembler(get_settings()), own_lifecycle=True)
+    server.run("stdio")
 
 
 if __name__ == "__main__":

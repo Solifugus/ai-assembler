@@ -104,7 +104,8 @@ providers.
 ```
  browser (PWA) ──HTTP/SSE/WS──▶ FastAPI service
                                  ├── api/        routes, event stream, static files
-                                 ├── pipeline/   stages (from YAML), projects, gates, LangGraph graph
+                                 ├── pipeline/   stages (from YAML), project store, gates, LangGraph graph
+                                 ├── db.py       connection pool, SQL migrations
                                  ├── tutor/      prompts, structured responses, grounding
                                  ├── models/     Provider protocol → Claude API | Ollama | vLLM
                                  ├── retrieval/  chunking, embeddings, hybrid search, rerank
@@ -123,9 +124,17 @@ providers.
   tutor tokens and ingestion progress on one connection. WebSockets are used only
   where the browser must send a stream (tutor chat); SSE covers everything else because
   it survives proxies and reconnects for free.
-- **pipeline** owns the state machine. Stages come from YAML; projects and their
-  stage status live in Postgres (from iteration 2). The guided workflow is a LangGraph
-  graph with checkpoints so a run can resume, be inspected, and be replayed.
+- **pipeline** owns the state machine. Stages come from YAML. Projects, their current
+  stage and every gate result live in Postgres behind a `ProjectStore` protocol, with a
+  memory implementation for tests and for running without a database. The guided
+  workflow is a LangGraph graph with three nodes, `gate`, `coach` and `advance`, one
+  thread per project, checkpointed in Postgres: a run pauses when a stage opens,
+  survives a restart, and resumes from its checkpoint. The project tables are the
+  record; the checkpoint is the run.
+- **db** owns the connection pool and the schema. The schema is plain SQL under
+  `migrations/`, applied in order, each file in one transaction, and recorded in
+  `schema_migrations`. The LangGraph checkpointer creates its own tables beside them
+  from the same pool.
 - **models** owns every model call. One `Provider` protocol (`complete`, `stream`,
   `structured`, `embed`, `count_tokens`) with Claude and Ollama implementations; every
   call returns a `Usage` (model, tokens in and out, cache tokens, latency, cost) that
@@ -145,8 +154,11 @@ providers.
   BM25 plus pgvector search, then a reranking pass.
 - **cache** owns Redis: exact-match response cache, then semantic cache keyed on
   query embeddings with a similarity threshold.
-- **mcp** exposes tutor, gate and retrieval operations as MCP tools so any agent, not
-  only the PWA, can drive the assembler.
+- **mcp** exposes stages, lessons, projects, gates, the pipeline run and the tutor as
+  MCP tools from one `MCPServer`, served over stdio (`assembler mcp`) for editors and
+  agents on the same machine, and mounted at `/mcp` (streamable HTTP) on the service.
+  Tools call the same service layer the routes call, never HTTP, so one process holds
+  one truth and the PWA, the CLI and any agent see the same state.
 - **evals** owns the golden datasets, the three evaluation layers, judge calibration,
   and the CI entry point that fails the build when a metric drops.
 
@@ -165,6 +177,9 @@ Pydantic model in the owning package.
 | `Retriever` | retrieval | `search(query, k) -> list[Hit]` where a hit carries chunk, parent, score and source |
 | `Cache` | cache | `get(key) -> Response \| None`, `put(key, response, ttl)`, `semantic_get(embedding) -> Response \| None` |
 | `GateResult` | pipeline.gates | `{stage, checks: [{kind, passed, detail}], passed}` |
+| `ProjectStore` | pipeline.projects | `list()`, `get(id)`, `create(ProjectCreate)`, `record_gate(project, GateResult)`; async; memory and Postgres implementations |
+| `PipelineState`, `RunStatus` | pipeline.graph | graph state `{project_id, stage_id, gate, hint, passed, iterations, outcome}`; status adds `paused`, `next` nodes and the checkpoint history |
+| `Hint` | tutor | `{summary, steps, task}`: what the coach node returns for a failed gate |
 
 ### 5.3 Request flows
 
@@ -182,6 +197,16 @@ as `model.usage`.
 against the target repository, publishing one event per check, and stores the result.
 A passing gate opens the next stage.
 
+**Run the pipeline.** `POST /api/projects/{id}/run` starts or resumes the project's
+graph thread. The `gate` node runs the current stage's gate and records it. On failure
+the `coach` node asks the tutor for a typed hint built from the failing checks, and the
+run ends as `failed`. On success `advance` opens the next stage and interrupts, which
+persists a checkpoint and returns `paused`; the next `run` resumes from that
+checkpoint, in this process or a later one, and runs the newly opened gate. The last
+stage's pass ends the run as `complete`. `GET /api/projects/{id}/run` returns the
+status and the checkpoint history. Every node publishes a `run.*` event, and the same
+operations are MCP tools.
+
 ## 6. Stack
 
 | Concern | Choice | Why this rather than the alternative |
@@ -190,9 +215,9 @@ A passing gate opens the next stage.
 | Web framework | FastAPI | The field's default. Its request models are Pydantic, so the API and the structured-output schemas share one type system. |
 | Streaming | SSE (`sse-starlette`) for server-to-client, WebSocket for the tutor chat | SSE is plain HTTP: it passes proxies, reconnects itself and needs no client library. WebSockets only where the client streams too. |
 | Schemas | Pydantic v2 | One validation layer for HTTP bodies, YAML curriculum and model outputs. |
-| Workflow | LangGraph | Checkpointed, inspectable graphs rather than hand-rolled loops, so a multi-step run can resume and be replayed. |
-| Agent surface | MCP, official Python SDK | The open protocol agents and IDEs speak; the same tools serve the PWA and any agent. |
-| Database | PostgreSQL 17 with pgvector | One store for relational state, full-text search and vectors. A separate vector database would be a second system to run, back up and reason about. |
+| Workflow | LangGraph, checkpointed in Postgres | Checkpointed, inspectable graphs rather than hand-rolled loops, so a multi-step run can pause, resume after a restart and be replayed. A dynamic `interrupt()` marks the pause, which teaches the rule that comes with it: the code before an interrupt runs again on resume, so it must be idempotent. |
+| Agent surface | MCP, official Python SDK (`MCPServer`), stdio and streamable HTTP | The open protocol agents and IDEs speak; the same tools serve the PWA and any agent. Stdio for a local editor, HTTP for anything remote. |
+| Database | PostgreSQL 17 with pgvector; schema as numbered SQL migrations applied by the service | One store for relational state, full-text search and vectors. A separate vector database would be a second system to run, back up and reason about. Plain SQL rather than an ORM and Alembic because the schema is a handful of tables and the full-text and vector SQL of stage 3 reads better as SQL than through a query builder; the migration runner is forty lines and transactional, which Postgres DDL allows. |
 | Cache | Redis | The standard for exact and semantic caching with TTLs; also the shared store for rate limits and circuit-breaker state. |
 | Models | Claude API through the `anthropic` SDK (default `claude-opus-5-5`, server-side fallbacks on); Ollama over HTTP (default `llama3.2:3b`); vLLM later | One frontier provider and one local runtime behind one protocol. The local path teaches quantization and serving; the remote path teaches cost and context budgets. The local default is a non-thinking model that fits the 4 GB GPU whole, because a thinking model with thinking off still leaks reasoning into streamed text and a model that spills out of VRAM runs several times slower. |
 | Evaluation | DeepEval and Ragas | Established frameworks with the three layers built in; a hand-written judge would reinvent their metrics without their calibration tooling. |
@@ -215,6 +240,11 @@ teaches them begins, so the base install stays small and each addition is delibe
 - **Logging** lines begin with the time, then a short description, then the details.
   Errors are collected and logged; the service continues unless the error makes the
   operation meaningless.
+- **Stores.** The service expects Postgres at `ASSEMBLER_DATABASE_URL` and migrates on
+  start. If Postgres is unreachable it logs the error and runs on the memory store with
+  an in-memory checkpointer, and `/health` reports `store: memory`. A tutor without
+  persistence is still useful; a service that refuses to start teaches nothing.
+  `ASSEMBLER_STORE=memory` chooses that mode deliberately, which tests do.
 - **Safeguards** (from iteration 4): every outbound call has a timeout; providers sit
   behind a circuit breaker; every loop has a hard iteration limit; every tool is
   idempotent or carries an idempotency key.
@@ -230,7 +260,7 @@ tests for regression, and is the lesson for one stage.
 |---|---|---|---|
 | 0 | Runnable skeleton | Repo layout, stages from YAML, API with health, stages and SSE, PWA listing stages and the first lesson, compose for Postgres and Redis, tests, CI | 1 Foundation (draft) |
 | 1 | Model consumption | `Provider` protocol with Claude and Ollama, usage ledger with cost, structured outputs with validation retry, the tutor answering with a typed response and streaming concept explanations, provider and usage views in the PWA | 2 |
-| 2 | Orchestration | Projects and stage state in Postgres, the pipeline as a LangGraph graph with checkpoints, gate runner, MCP server | 3 (first half) |
+| 2 | Orchestration | Projects and gate results in Postgres behind a store protocol, SQL migrations, the pipeline as a LangGraph graph with Postgres checkpoints that pauses at each opened stage, a coach hint on a failed gate, MCP server over stdio and HTTP, run view in the PWA | 3 (first half) |
 | 3 | Retrieval | Lesson and notes ingestion with layout-aware and parent-child chunking, hybrid search with reranking, tutor grounded with citations | 3 (second half) |
 | 4 | Production | Image, compose, kind manifests, Redis exact and semantic cache, timeouts, circuit breaker, iteration limits, idempotent tools | 4 |
 | 5 | Operations | Golden dataset, three evaluation layers, judge calibration, CI gate, traces, model router, cost and latency view | 5 |
@@ -274,3 +304,9 @@ re-deriving them.
 | 2026-11-27 | Default Claude model is `claude-opus-5-5` at `medium` effort, with server-side fallbacks enabled; default local model is `llama3.2:3b` | The current Opus is the reference-quality model and the SDK's recommended default; fallbacks keep a safety refusal from becoming an outage. The local default is non-thinking and fits the GPU; `qwen3:4b` leaked reasoning into streams and spilled out of VRAM |
 | 2026-11-27 | Token counts come from the provider (`count_tokens` on the Claude API); Ollama counts are a labelled estimate | Another vendor's tokenizer (`tiktoken`) miscounts Claude tokens and looks right while doing so |
 | 2026-11-27 | The tutor grounds on the whole lesson in the system prompt until iteration 3 | A lesson is a few thousand tokens and fits; retrieval is the stage 3 lesson, not a prerequisite for stage 2 |
+| 2026-11-27 | Schema as numbered SQL files under `migrations/`, applied by the service in transactions and recorded in `schema_migrations` | A handful of tables, and stage 3's full-text and vector SQL is clearer as SQL; SQLAlchemy with Alembic was the alternative and would add a query layer the curriculum does not teach |
+| 2026-11-27 | The pipeline graph has one thread per project, nodes `gate`, `coach`, `advance`, and pauses with a dynamic `interrupt()` after each stage opens | A pause at every opened stage is the natural rhythm of the work (do the tasks, then continue), and resuming from a Postgres checkpoint across a restart is the lesson; running all gates in one pass was the alternative and would only report the first failure |
+| 2026-11-27 | The project tables are the record and the checkpoint is the run | The store answers "where is this project"; the checkpoint answers "where was this run"; keeping both in the graph state would make the graph the database |
+| 2026-11-27 | Postgres unreachable at start falls back to the memory store with a logged error, reported in `/health` | The tutor and lessons work without persistence; failing to start was the alternative |
+| 2026-11-27 | The MCP server calls the service layer in-process and is served over stdio and mounted at `/mcp` | One truth per process; a server that called the HTTP API would double every contract. The 2.x SDK's `MCPServer` is the current name of what 1.x called `FastMCP` |
+| 2026-11-27 | The coach node tolerates provider failure: the gate result stands and the hint is empty | A failed gate is evidence the user needs even when the model is unavailable or unfunded |

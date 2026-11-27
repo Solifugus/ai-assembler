@@ -30,6 +30,16 @@ Anthropic SDK or call Ollama outside that package. Structured output goes throug
 Tag every call with a `purpose`. Tests use `tests/fakes.py:FakeProvider`, never the
 network. Load the `claude-api` skill before touching `models/claude.py`.
 
+## Service layer, store and graph
+
+Routes (`api/app.py`), MCP tools (`mcp/server.py`) and the CLI are thin shells over
+`service.py:Assembler`; put an operation there once and call it from all three. Projects
+go through the `ProjectStore` protocol (memory and Postgres); tests use the memory
+store (`settings.store = "memory"`), and `tests/test_store.py` runs against a throwaway
+schema when Postgres is up. Schema changes are a new numbered file in `migrations/`;
+never edit an applied one. Graph nodes in `pipeline/graph.py` must be idempotent up to
+their `interrupt()` call and every loop must have a bound.
+
 ## Adding a stage, task, or gate check
 
 Edit `curriculum/stages.yaml`. Stages are data, not code. A lesson lives at

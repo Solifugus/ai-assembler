@@ -16,19 +16,32 @@ The design document is `docs/design.md`. Read it first.
 ## Run it
 
 ```sh
+podman compose up -d       # Postgres (pgvector) on 5433 and Redis; needs podman-compose
 uv sync                    # Python 3.12 virtualenv with the base dependencies
 uv run assembler stages    # list the five stages from curriculum/stages.yaml
-uv run assembler serve     # http://localhost:8000  (PWA, API, SSE events, tutor)
-uv run pytest              # tests
+uv run assembler serve     # http://localhost:8000  (PWA, API, SSE events, tutor, MCP)
+uv run pytest              # tests (the Postgres ones skip when it is not running)
 uv run ruff check          # lint
 ```
 
-Infrastructure for later iterations (Postgres with pgvector, Redis) is described in
-`compose.yaml`:
+The service migrates the database on start (`uv run assembler migrate` does it by
+hand). Without Postgres it runs on a memory store and says so in `/health`.
+
+## Pipeline runs and MCP
+
+A project moves through the stages by running its pipeline: the current gate runs,
+and on a pass the next stage opens and the run pauses at a checkpoint in Postgres. Do
+the stage's tasks, then run it again; it resumes from the checkpoint, in this process
+or a later one. On a failed gate the tutor returns a typed hint.
+
+The same operations are MCP tools. Over stdio, for Claude Code or another agent on
+this machine:
 
 ```sh
-podman compose up -d       # needs podman-compose or docker-compose as the provider
+claude mcp add assembler -- uv run --directory "$PWD" assembler mcp
 ```
+
+Over HTTP, the running service serves the same tools at `http://localhost:8000/mcp`.
 
 ## Models
 
@@ -48,6 +61,7 @@ tokens, latency and cost appear at `/api/usage` and in the app header.
 docs/design.md       the design document; every iteration starts by updating it
 docs/lessons/        one folder per stage; the lesson is also the tutor's corpus
 curriculum/          stages, tasks and gate checks as data (stages.yaml)
+migrations/          numbered SQL files; applied in order on start
 src/assembler/       the service: api, pipeline, models, tutor, retrieval, cache, mcp, evals
 web/                 the progressive web app (no framework)
 evals/golden/        golden datasets for the evaluation gate

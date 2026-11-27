@@ -7,6 +7,8 @@ const state = {
 	selectedProject: null,
 	models: [],
 	explaining: null,
+	run: null,       // RunHistory for the selected project
+	running: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -59,7 +61,7 @@ function renderProjects() {
 		meta.textContent = `${project.root} · at ${project.current_stage}`;
 		li.append(meta);
 		if (project.id === state.selectedProject?.id) li.classList.add("selected");
-		li.onclick = () => { state.selectedProject = project; renderProjects(); renderStages(); renderDetail(); };
+		li.onclick = () => { state.selectedProject = project; renderProjects(); renderStages(); renderDetail(); refreshRun(); };
 		list.append(li);
 	}
 }
@@ -100,6 +102,39 @@ function renderDetail() {
 		p.textContent = "Select a project to run this gate against it.";
 		gate.append(p);
 	}
+}
+
+function renderRun() {
+	const box = $("detail-run");
+	const project = state.selectedProject;
+	if (!project) { box.innerHTML = `<div class="meta">Pipeline: select a project to run it through the gates.</div>`; return; }
+	const run = state.run;
+	const status = run?.status;
+	const outcome = state.running ? "running" : (status?.outcome || "idle");
+	let html = `<div>Pipeline for <b>${project.name}</b>: <span class="outcome ${outcome}">${outcome}</span>`;
+	if (status?.opened) html += ` — ${status.opened} is open; do its tasks, then continue.`;
+	else if (outcome === "failed" && status?.stage_id) html += ` — the ${status.stage_id} gate failed.`;
+	else if (outcome === "complete") html += ` — every gate passed.`;
+	else if (outcome === "idle") html += ` — at ${project.current_stage}.`;
+	html += `</div>`;
+	if (status?.hint) {
+		html += `<div class="hint"><div>${status.hint.summary}</div><ul>${status.hint.steps.map((s) => `<li>${s}</li>`).join("")}</ul>`;
+		if (status.hint.task) html += `<div class="meta">task: ${status.hint.task}</div>`;
+		html += `</div>`;
+	}
+	if (run?.checkpoints?.length) {
+		html += `<div class="checkpoints">${run.checkpoints.length} checkpoint${run.checkpoints.length === 1 ? "" : "s"}`;
+		const last = run.checkpoints[0];
+		if (last.created_at) html += ` · last ${new Date(last.created_at).toLocaleString()}`;
+		if (last.next.length) html += ` · resumes at ${last.next.join(", ")}`;
+		html += `</div>`;
+	}
+	box.innerHTML = html;
+	const btn = document.createElement("button");
+	btn.textContent = outcome === "paused" ? "Continue the pipeline" : "Run the pipeline";
+	btn.disabled = state.running;
+	btn.onclick = runPipeline;
+	box.append(btn);
 }
 
 function renderConcepts() {
@@ -189,6 +224,29 @@ async function selectStage(id) {
 	}
 }
 
+async function refreshRun() {
+	const project = state.selectedProject;
+	if (!project) { state.run = null; renderRun(); return; }
+	try { state.run = await api(`/api/projects/${project.id}/run`); } catch (e) { state.run = null; }
+	renderRun();
+}
+
+async function runPipeline() {
+	const project = state.selectedProject;
+	if (!project || state.running) return;
+	state.running = true;
+	renderRun();
+	try {
+		await api(`/api/projects/${project.id}/run`, { method: "POST" });
+	} catch (e) {
+		logEvent("error", { payload: { message: e.message } });
+	}
+	state.running = false;
+	await refreshProjects();
+	await refreshRun();
+	refreshUsage();
+}
+
 async function runGate() {
 	const project = state.selectedProject;
 	const stage = state.selectedStage;
@@ -272,6 +330,7 @@ async function refreshProjects() {
 	renderProjects();
 	renderStages();
 	renderDetail();
+	renderRun();
 }
 
 $("project-form").onsubmit = async (e) => {
@@ -285,6 +344,7 @@ $("project-form").onsubmit = async (e) => {
 		});
 		e.target.reset();
 		await refreshProjects();
+		await refreshRun();
 	} catch (err) {
 		logEvent("error", { payload: { message: err.message } });
 	}
@@ -296,7 +356,7 @@ function listen() {
 	const source = new EventSource("/api/events");
 	source.onopen = () => $("status").classList.add("live");
 	source.onerror = () => $("status").classList.remove("live");
-	const types = ["hello", "project.created", "gate.started", "gate.check", "gate.finished", "tutor.asked", "tutor.answered", "model.usage"];
+	const types = ["hello", "project.created", "gate.started", "gate.check", "gate.finished", "run.started", "run.node", "run.finished", "tutor.asked", "tutor.answered", "model.usage"];
 	for (const type of types) {
 		source.addEventListener(type, (e) => {
 			const data = JSON.parse(e.data);
@@ -316,6 +376,7 @@ function listen() {
 (async function start() {
 	const health = await api("/health");
 	$("version").textContent = `v${health.version}`;
+	$("store").textContent = `${health.store} store`;
 	state.stages = await api("/api/stages");
 	state.models = await api("/api/models");
 	renderModels();

@@ -5,6 +5,7 @@ environment variables (or a local .env that is never committed). See docs/design
 """
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -20,8 +21,13 @@ class Settings(BaseSettings):
     lessons_root: Path = ROOT
     web_dir: Path = ROOT / "web"
 
-    # Backing stores; used from iteration 2 (Postgres) and 4 (Redis).
+    # Backing stores. Projects, gate results and pipeline checkpoints live in Postgres;
+    # `store=memory` runs without it (tests do this), and an unreachable Postgres falls
+    # back to memory with a logged error. Redis arrives with iteration 4.
+    store: Literal["postgres", "memory"] = "postgres"
     database_url: str = "postgresql://assembler:assembler@localhost:5433/assembler"
+    database_schema: str | None = None  # a search_path for tests; None means public
+    migrations_dir: Path = ROOT / "migrations"
     redis_url: str = "redis://localhost:6379/0"
 
     # Model providers. The Anthropic SDK resolves its own credentials (ANTHROPIC_API_KEY

@@ -40,6 +40,18 @@ class TutorAnswer(BaseModel):
     confidence: float = Field(ge=0, le=1, description="How well the lesson supports this answer")
 
 
+class Hint(BaseModel):
+    """What the coach node returns when a gate fails: direction, not the deliverable."""
+
+    summary: str = Field(description="One or two sentences on why the gate failed, plain prose")
+    steps: list[str] = Field(
+        default_factory=list, description="At most three concrete next steps, each one sentence"
+    )
+    task: str | None = Field(
+        default=None, description="Id of the stage task these steps belong to, or null"
+    )
+
+
 SYSTEM = """You are the tutor inside ai-assembler, an application that guides one experienced \
 software engineer through becoming an AI engineer. You teach the current stage of a \
 five-stage pipeline. You explain, compare alternatives, review the learner's thinking and \
@@ -63,6 +75,16 @@ headers, no bullet lists unless listing parallel items.
 EXPLAIN = """Explain the concept "{concept}" to the learner in the context of stage {number}, \
 {title}. Say what it is, why it matters in an AI system, and what the alternative choices are \
 and when you would pick each. About 200 words, plain prose, no headers."""
+
+
+COACH = """The learner ran the gate for stage {number}, {title}, against their project and \
+these checks failed:
+
+{failures}
+
+Say why each failed in the learner's terms, then give at most three concrete next steps that \
+move the gate toward passing. Point at the stage task the steps belong to. Do not write the \
+code or the files for them."""
 
 
 class Tutor:
@@ -117,6 +139,29 @@ class Tutor:
         if answer.next_task not in valid_ids:
             answer.next_task = None
         return answer
+
+    async def coach(
+        self, stage: Stage, failures: list[tuple[str, str]], provider: str | None = None
+    ) -> Hint:
+        """A typed hint for a failed gate. `failures` are (description, detail) pairs."""
+        text = "\n".join(
+            f"- {description}\n  {detail[-600:] if detail else '(no output)'}"
+            for description, detail in failures
+        )
+        result = await structured(
+            self.provider(provider),
+            COACH.format(number=stage.number, title=stage.title, failures=text),
+            Hint,
+            system=self.system_prompt(stage),
+            purpose="tutor.coach",
+            max_attempts=self._max_attempts,
+            on_usage=self._ledger.record,
+        )
+        hint = result.value
+        if hint.task not in {t.id for t in stage.tasks}:
+            hint.task = None
+        hint.steps = hint.steps[:3]
+        return hint
 
     async def explain(self, stage: Stage, concept: str, provider: str | None = None):
         """Streams the explanation text; records usage when the stream ends."""

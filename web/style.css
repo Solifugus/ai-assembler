@@ -113,3 +113,13 @@ select { font: inherit; background: var(--blue-deep); color: var(--white); borde
 #tutor-answer .citation b { color: var(--white); }
 #tutor-explain { border-top: 1px dashed var(--grey); padding-top: 8px; white-space: pre-wrap; }
 .busy { color: var(--yellow); }
+
+#detail-run { margin: 10px 0; padding: 8px; border: 1px dashed var(--grey); }
+#detail-run .outcome { font-weight: bold; }
+#detail-run .outcome.paused, #detail-run .outcome.running { color: var(--yellow); }
+#detail-run .outcome.complete { color: var(--green); }
+#detail-run .outcome.failed { color: var(--red); }
+#detail-run .hint { border-left: 2px solid var(--yellow); padding-left: 8px; margin: 6px 0; }
+#detail-run .hint li { margin: 2px 0; }
+#detail-run .checkpoints { color: var(--grey); font-size: 13px; margin-top: 6px; }
+#detail-run button { margin-top: 6px; }

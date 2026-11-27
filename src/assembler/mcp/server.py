@@ -1,0 +1,103 @@
+"""The MCP server: the assembler's operations as tools for any agent.
+
+Tools call the service layer in-process, the same functions the HTTP routes call.
+Served two ways: `assembler mcp` speaks stdio for an editor or agent on this machine;
+the web service mounts the same server at `/mcp` over streamable HTTP. Every tool has a
+typed input (its signature) and a typed output (its return annotation), and every tool
+is idempotent or, like `run_pipeline`, safe to repeat. See docs/design.md §5.1.
+"""
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from mcp.server.mcpserver import MCPServer
+
+from assembler import __version__
+from assembler.models.ledger import UsageReport
+from assembler.pipeline.gates import GateResult
+from assembler.pipeline.graph import RunHistory, RunStatus
+from assembler.pipeline.projects import Project, ProjectCreate
+from assembler.pipeline.stages import Stage, StageSummary
+from assembler.service import Assembler
+from assembler.tutor import TutorAnswer
+
+INSTRUCTIONS = """ai-assembler guides an AI-engineering project through five stages, each with \
+a lesson, tasks and an automated gate. Use list_stages and get_stage to see the curriculum, \
+read_lesson for the teaching text, create_project to register a repository, run_gate to check \
+one stage, run_pipeline to run the current gate and open the next stage (it pauses at each \
+opened stage; call it again to continue), pipeline_status for where a run stands, and \
+ask_tutor for a grounded, typed answer about a stage. The tutor never writes a task's \
+deliverable; the learner does."""
+
+
+def build_mcp_server(assembler: Assembler, *, own_lifecycle: bool) -> MCPServer:
+    """`own_lifecycle` starts and stops the assembler with the server (stdio); the web
+    service passes False because its own lifespan does that."""
+
+    @asynccontextmanager
+    async def lifespan(_: MCPServer) -> AsyncIterator[dict]:
+        await assembler.start()
+        try:
+            yield {}
+        finally:
+            await assembler.stop()
+
+    server = MCPServer(
+        "ai-assembler",
+        instructions=INSTRUCTIONS,
+        version=__version__,
+        lifespan=lifespan if own_lifecycle else None,
+    )
+
+    @server.tool(description="The five stages with task and gate counts.")
+    async def list_stages() -> list[StageSummary]:
+        return [StageSummary.of(s) for s in assembler.curriculum.stages]
+
+    @server.tool(description="One stage in full: summary, concepts, tasks and gate checks.")
+    async def get_stage(stage_id: str) -> Stage:
+        return assembler.stage(stage_id)
+
+    @server.tool(description="The lesson text (markdown) for a stage.")
+    async def read_lesson(stage_id: str) -> str:
+        return assembler.lesson(assembler.stage(stage_id))
+
+    @server.tool(description="Projects the assembler is guiding, with their current stage.")
+    async def list_projects() -> list[Project]:
+        return await assembler.store.list()
+
+    @server.tool(description="Register a project repository; it starts at stage 1.")
+    async def create_project(name: str, root: str, package: str | None = None) -> Project:
+        return await assembler.create_project(
+            ProjectCreate(name=name, root=Path(root), package=package)
+        )
+
+    @server.tool(description="Run one stage's gate against a project (default: its current stage).")
+    async def run_gate(project_id: str, stage_id: str | None = None) -> GateResult:
+        project = await assembler.project(project_id)
+        return await assembler.run_gate(project, assembler.stage(stage_id or project.current_stage))
+
+    @server.tool(
+        description="Start or resume the project's pipeline run: checks the current gate, "
+        "opens the next stage and pauses. Repeat to continue."
+    )
+    async def run_pipeline(project_id: str) -> RunStatus:
+        project = await assembler.project(project_id)
+        assert assembler.runner is not None
+        return await assembler.runner.run(project)
+
+    @server.tool(description="Where a project's pipeline run stands, with its checkpoint history.")
+    async def pipeline_status(project_id: str) -> RunHistory:
+        await assembler.project(project_id)
+        assert assembler.runner is not None
+        return await assembler.runner.history(project_id)
+
+    @server.tool(description="Ask the tutor about a stage; the answer cites the lesson.")
+    async def ask_tutor(stage_id: str, question: str, provider: str | None = None) -> TutorAnswer:
+        return await assembler.ask(assembler.stage(stage_id), question, provider)
+
+    @server.tool(description="Model usage so far: calls, tokens and cost by model.")
+    async def usage() -> UsageReport:
+        return assembler.ledger.report()
+
+    return server

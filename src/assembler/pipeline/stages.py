@@ -70,6 +70,28 @@ class Stage(BaseModel):
         return int(self.id.split("-", 1)[0])
 
 
+class StageSummary(BaseModel):
+    """What a list of stages shows: enough to pick one, not the whole lesson plan."""
+
+    id: str
+    title: str
+    summary: str
+    concepts: list[str]
+    task_count: int
+    gate_count: int
+
+    @classmethod
+    def of(cls, stage: Stage) -> "StageSummary":
+        return cls(
+            id=stage.id,
+            title=stage.title,
+            summary=stage.summary,
+            concepts=stage.concepts,
+            task_count=len(stage.tasks),
+            gate_count=len(stage.gate),
+        )
+
+
 class Curriculum(BaseModel):
     stages: list[Stage]
 

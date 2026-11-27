@@ -55,3 +55,55 @@ def test_events_stream_delivers_published_events(client, tmp_path):
         data_line = next(line for line in lines if line.startswith("data:"))
     assert event_line == "event: project.created"
     assert json.loads(data_line[len("data:") :])["payload"] == {"name": "demo"}
+
+
+def test_health_reports_store(client):
+    assert client.get("/health").json()["store"] == "memory"
+
+
+def test_pipeline_run_endpoints(mini_settings, project_dir):
+    from fastapi.testclient import TestClient
+
+    from assembler.api.app import create_app
+    from tests.conftest import GOOD_HINT
+    from tests.fakes import FakeProvider
+
+    mini_settings.default_provider = "fake"
+    fake = FakeProvider(structured_texts=[GOOD_HINT])
+    with TestClient(create_app(mini_settings, providers={"fake": fake})) as client:
+        project = client.post("/api/projects", json={"name": "p", "root": str(project_dir)}).json()
+        idle = client.get(f"/api/projects/{project['id']}/run").json()
+        assert idle["status"]["outcome"] == "idle"
+        assert client.post("/api/projects/nope/run").status_code == 404
+
+        status = client.post(f"/api/projects/{project['id']}/run").json()
+        assert status["outcome"] == "failed"  # stage1.ok is absent
+        assert status["hint"]["summary"]
+
+        (project_dir / "stage1.ok").write_text("")
+        status = client.post(f"/api/projects/{project['id']}/run").json()
+        assert status["outcome"] == "paused"
+        assert status["opened"] == "2-second"
+        history = client.get(f"/api/projects/{project['id']}/run").json()
+        assert history["checkpoints"][0]["next"] == ["advance"]
+
+
+def test_mcp_is_mounted_over_http(client):
+    initialize = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"},
+        },
+    }
+    headers = {"accept": "application/json, text/event-stream"}
+    for path in ("/mcp", "/mcp/"):
+        with client.stream("POST", path, json=initialize, headers=headers) as res:
+            assert res.status_code == 200, path
+            assert res.headers.get("mcp-session-id")
+            first = next(line for line in res.iter_lines() if line.startswith("data:"))
+        body = json.loads(first[len("data:") :])
+        assert body["result"]["serverInfo"]["name"] == "ai-assembler"
