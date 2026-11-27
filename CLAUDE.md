@@ -76,10 +76,20 @@ model into an error. `/api/operations` derives budgets from the ledger and the r
 log; a new kind of request records itself with `_record_request`. DeepEval is behind
 `uv sync --extra operations` and its test skips without it.
 
+## Scaffolding and the pilot
+
+`assembler scaffold` copies `curriculum/skeletons/<stage>/<task>/` into a project with
+`<project>` substituted and never overwrites; `tests/test_scaffold.py` scaffolds every
+stage into a temporary project and runs ruff on it, so a skeleton must be lint-clean
+and parse. A skeleton gives docstrings, signatures and failing tests, not bodies; every
+task has one (the test checks). The pilot is `~/development/lendcheck` (its own git
+repository on `master`); `docs/pilot.md` is the walk. Do not write the pilot's task code.
+
 ## Adding a stage, task, or gate check
 
 Edit `curriculum/stages.yaml`. Stages are data, not code. A lesson lives at
-`docs/lessons/<stage-id>/lesson.md`. Gate check kinds are implemented in
+`docs/lessons/<stage-id>/lesson.md`; a task's skeleton at
+`curriculum/skeletons/<stage-id>/<task-id>/`. Gate check kinds are implemented in
 `src/assembler/pipeline/gates.py`; add a new kind there and document it in the design.
 
 ## Teaching contract

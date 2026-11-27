@@ -28,12 +28,21 @@ The service migrates the database on start (`uv run assembler migrate` does it b
 hand) and ingests the corpus in the background. Without Postgres it runs on a memory
 store and index and says so in `/health`.
 
-## Pipeline runs and MCP
+## Pipeline runs, scaffolding and MCP
 
 A project moves through the stages by running its pipeline: the current gate runs,
 and on a pass the next stage opens and the run pauses at a checkpoint in Postgres. Do
 the stage's tasks, then run it again; it resumes from the checkpoint, in this process
 or a later one. On a failed gate the tutor returns a typed hint.
+
+```sh
+uv run assembler scaffold /path/to/project --stage 1-foundation --package my_app
+```
+
+writes the stage's task skeletons into the project (also a button in the app, a route
+and an MCP tool): module docstrings that say what to build, signatures, and tests that
+fail until the code exists. Files already there are kept. The skeletons live under
+`curriculum/skeletons/<stage>/<task>/` with `<project>` standing for the package.
 
 The same operations are MCP tools, over stdio (`assembler mcp`) and at
 `http://localhost:8000/mcp` on the running service.
@@ -98,6 +107,13 @@ compose, `ollama-host` in Kubernetes, which `make deploy` points at the address 
 resolves `host.containers.internal` to). Ollama listens only on loopback by default, so the host must run it with
 `OLLAMA_HOST=0.0.0.0` (a systemd override on `ollama.service`), or the ConfigMap must
 point at a remote Ollama machine instead.
+
+## The pilot
+
+The first project the assembler guides is `../lendcheck`: loan documents in,
+compliance findings out, checked against Regulation B. `docs/pilot.md` is the walk
+through the five stages in the pilot's terms, and what the assembler provided (design,
+corpus, golden notices, skeletons) versus what is written by hand (every task).
 
 ## Evaluation, traces and budgets
 

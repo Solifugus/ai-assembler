@@ -1,4 +1,4 @@
-.PHONY: dev test lint fmt up down migrate mcp ingest search evals evals-gate evals-baseline calibrate tracing image app kind-up kind-load deploy undeploy kind-down secrets
+.PHONY: dev test lint fmt up down scaffold migrate mcp ingest search evals evals-gate evals-baseline calibrate tracing image app kind-up kind-load deploy undeploy kind-down secrets
 
 dev:            ## run the service with reload
 	uv run assembler serve --reload
@@ -17,6 +17,9 @@ up:             ## postgres + redis
 
 down:
 	podman compose down
+
+scaffold:       ## write a stage's skeletons: make scaffold PROJECT=../lendcheck STAGE=1-foundation PACKAGE=lendcheck
+	uv run assembler scaffold $(PROJECT) --stage $(STAGE) --package $(PACKAGE)
 
 migrate:        ## apply pending SQL migrations
 	uv run assembler migrate

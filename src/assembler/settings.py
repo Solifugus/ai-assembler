@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8000
     curriculum: Path = ROOT / "curriculum" / "stages.yaml"
+    skeletons_dir: Path = ROOT / "curriculum" / "skeletons"
     lessons_root: Path = ROOT
     web_dir: Path = ROOT / "web"
 

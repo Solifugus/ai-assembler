@@ -20,6 +20,7 @@ from assembler.observability import Trace
 from assembler.pipeline.gates import GateResult
 from assembler.pipeline.graph import RunHistory, RunStatus
 from assembler.pipeline.projects import Project, ProjectCreate
+from assembler.pipeline.scaffold import ScaffoldReport
 from assembler.pipeline.stages import Stage, StageSummary
 from assembler.retrieval import CorpusStatus, Hit, IngestReport
 from assembler.service import Assembler, OperationsReport
@@ -79,6 +80,14 @@ def build_mcp_server(assembler: Assembler, *, own_lifecycle: bool) -> MCPServer:
             ProjectCreate(name=name, root=Path(root), package=package)
         )
 
+    @server.tool(
+        description="Write a stage's task skeletons (docstrings, signatures, failing tests) "
+        "into the project; existing files are kept. Default: its current stage."
+    )
+    async def scaffold_stage(project_id: str, stage_id: str | None = None) -> ScaffoldReport:
+        project = await assembler.project(project_id)
+        return await assembler.scaffold(project, assembler.stage(stage_id or project.current_stage))
+
     @server.tool(description="Run one stage's gate against a project (default: its current stage).")
     async def run_gate(project_id: str, stage_id: str | None = None) -> GateResult:
         project = await assembler.project(project_id)
@@ -90,8 +99,7 @@ def build_mcp_server(assembler: Assembler, *, own_lifecycle: bool) -> MCPServer:
     )
     async def run_pipeline(project_id: str) -> RunStatus:
         project = await assembler.project(project_id)
-        assert assembler.runner is not None
-        return await assembler.runner.run(project)
+        return await assembler.run_pipeline(project)
 
     @server.tool(description="Where a project's pipeline run stands, with its checkpoint history.")
     async def pipeline_status(project_id: str) -> RunHistory:

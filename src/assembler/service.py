@@ -28,7 +28,7 @@ from assembler.models.resilience import ResilientProvider
 from assembler.models.router import RouterProvider
 from assembler.observability import Telemetry, Trace
 from assembler.pipeline.gates import CheckResult, GateResult, run_gate
-from assembler.pipeline.graph import PipelineRunner
+from assembler.pipeline.graph import PipelineRunner, RunStatus
 from assembler.pipeline.projects import (
     MemoryProjectStore,
     PostgresProjectStore,
@@ -36,6 +36,7 @@ from assembler.pipeline.projects import (
     ProjectCreate,
     ProjectStore,
 )
+from assembler.pipeline.scaffold import ScaffoldReport, scaffold
 from assembler.pipeline.stages import Curriculum, Stage, load_curriculum, read_lesson
 from assembler.retrieval import (
     ChunkIndex,
@@ -431,6 +432,33 @@ class Assembler:
         project = await self.store.create(data)
         await self.publish("project.created", project=project.id, payload={"name": project.name})
         return project
+
+    async def run_pipeline(self, project: Project) -> RunStatus:
+        """Start or resume the project's graph run, inside one root span for gate and coach."""
+        assert self.runner is not None, "start() first"
+        with self.telemetry.span("pipeline.run", project=project.id, stage=project.current_stage):
+            return await self.runner.run(project)
+
+    async def scaffold(self, project: Project, stage: Stage) -> ScaffoldReport:
+        """Copy the stage's task skeletons into the project; existing files are kept."""
+
+        async def on_created(path: str) -> None:
+            await self.publish(
+                "scaffold.created", project=project.id, stage=stage.id, payload={"path": path}
+            )
+
+        with self.telemetry.span("project.scaffold", project=project.id, stage=stage.id) as span:
+            report = await scaffold(
+                stage, project.root, project.package, self.settings.skeletons_dir, on_created
+            )
+            span.set_attributes({"created": len(report.created), "kept": len(report.kept)})
+        await self.publish(
+            "scaffold.finished",
+            project=project.id,
+            stage=stage.id,
+            payload={"created": len(report.created), "kept": len(report.kept)},
+        )
+        return report
 
     async def run_gate(self, project: Project, stage: Stage) -> GateResult:
         async def on_check(check: CheckResult) -> None:

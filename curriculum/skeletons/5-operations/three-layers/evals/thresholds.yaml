@@ -1,0 +1,13 @@
+# What a run must meet (stage 5, lesson 5, §5). Set each from your first honest run,
+# then raise them as the service improves; never lower one to make a run pass.
+minimums:
+  deterministic.pass_rate: 0.0
+  semantic.similarity: 0.0
+  retrieval.hit_rate: 0.0
+  judge.faithfulness: 0.0
+  judge.correctness: 0.0
+maximums:
+  latency.p95_ms: 60000
+  cost.per_item_usd: 0.05
+# How far a minimum metric may fall below the baseline before the gate fails.
+regression: 0.05

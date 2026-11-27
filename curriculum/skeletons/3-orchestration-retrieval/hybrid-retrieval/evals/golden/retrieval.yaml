@@ -1,0 +1,9 @@
+# The labelled retrieval set: queries with the source (a path suffix) whose passage must
+# come back in the top k. Write at least eight from your corpus: exact identifiers,
+# paraphrases, and two that are hard (the answer is in a section with an unhelpful
+# heading). Measure recall at k with and without the reranker.
+items: []
+#  - id: specific-reasons
+#    query: may a notice say the applicant failed our internal credit standards?
+#    source: 12-cfr-1002.md
+#    heading: 1002.9

@@ -69,7 +69,10 @@ a provider layer (stage 2) inside a sound service (stage 1).
       min: 0.85
 ```
 
-A task names what the user builds and which concepts it exercises. A gate is a list
+A task names what the user builds and which concepts it exercises. Its **skeleton**,
+when one exists, is the directory `curriculum/skeletons/<stage>/<task>/`: the files the
+task starts from, laid out as they will sit in the target project, with `<project>`
+standing for the package in paths and contents. A gate is a list
 of checks the assembler runs against the target project; every check kind is
 deterministic so that a gate result is reproducible. Check kinds in iteration 0 are
 `path_exists` and `command`; `eval_threshold` arrives with stage 5.
@@ -87,8 +90,10 @@ Four instruments, used together, each with a distinct job:
   task). It is grounded by retrieval over the lessons and the user's own notes, and it
   refuses to write the deliverable of a task; it explains, reviews and hints.
 - **Tasks.** Concrete things the user builds in the target project. The assembler
-  scaffolds the file and test skeletons; the user writes the code. This division is
-  the point: retention comes from writing the key code oneself.
+  scaffolds the file and test skeletons (`assembler scaffold`): module docstrings that
+  say what to build and why, signatures, and tests that fail until the code exists.
+  The user writes the code. This division is the point: retention comes from writing
+  the key code oneself, and a red test is a clearer brief than a paragraph.
 - **Gate.** Automated checks that decide whether a stage is complete. Gates are honest
   in a way a tutor cannot be, because they run the code.
 
@@ -104,7 +109,7 @@ providers.
 ```
  browser (PWA) ──HTTP/SSE/WS──▶ FastAPI service
                                  ├── api/        routes, event stream, static files
-                                 ├── pipeline/   stages (from YAML), project store, gates, LangGraph graph
+                                 ├── pipeline/   stages (from YAML), project store, gates, scaffolds, LangGraph graph
                                  ├── db.py       connection pool, SQL migrations
                                  ├── tutor/      prompts, structured responses, grounding
                                  ├── models/     Provider protocol → Claude API | Ollama | router (auto)
@@ -131,7 +136,14 @@ providers.
   workflow is a LangGraph graph with three nodes, `gate`, `coach` and `advance`, one
   thread per project, checkpointed in Postgres: a run pauses when a stage opens,
   survives a restart, and resumes from its checkpoint. The project tables are the
-  record; the checkpoint is the run.
+  record; the checkpoint is the run. **Scaffolding** copies a stage's skeletons into
+  the project: for each task, the files under `curriculum/skeletons/<stage>/<task>/`
+  with `<project>` replaced by the package, or, for a task without a skeleton, a stub
+  deliverable carrying the task's description. A file that already exists is never
+  touched, so scaffolding is idempotent and the user's work is safe; the report says
+  what was created and what was kept. Scaffolding is explicit (a command, a route, a
+  tool, a button) rather than a side effect of a stage opening, so nothing writes into
+  the user's repository without being asked.
 - **db** owns the connection pool and the schema. The schema is plain SQL under
   `migrations/`, applied in order, each file in one transaction, and recorded in
   `schema_migrations`. The LangGraph checkpointer creates its own tables beside them
@@ -224,7 +236,8 @@ providers.
   provider runs the whole suite in tests. DeepEval's metric library is reachable
   through an adapter behind the optional `operations` group.
 - **observability** owns traces. One tracer for the process; the service opens a root
-  span per operation (`tutor.ask`, `tutor.explain`, `corpus.ingest`, `evals.run`), the
+  span per operation (`tutor.ask`, `tutor.explain`, `corpus.ingest`, `evals.run`,
+  `pipeline.run`, `project.scaffold`), the
   retriever, the cache and the resilient provider open children, and a model span
   carries the model, purpose, token counts and cost as attributes. Finished spans go
   to an in-process ring buffer that `/api/traces` and the PWA read, so a request can
@@ -259,6 +272,7 @@ Pydantic model in the owning package.
 | `ProjectStore` | pipeline.projects | `list()`, `get(id)`, `create(ProjectCreate)`, `record_gate(project, GateResult)`; async; memory and Postgres implementations |
 | `PipelineState`, `RunStatus` | pipeline.graph | graph state `{project_id, stage_id, gate, hint, passed, iterations, outcome}`; status adds `paused`, `next` nodes and the checkpoint history |
 | `Hint` | tutor | `{summary, steps, task}`: what the coach node returns for a failed gate |
+| `ScaffoldReport` | pipeline.scaffold | `{project, stage, created: [path], kept: [path]}`; `scaffold(stage, project_root, package)` copies the stage's skeletons with `<project>` substituted and never overwrites |
 | `GoldenItem`, `RetrievalItem` | evals.golden | a tutor item is `{id, stage, question, reference, must_mention, must_not_mention, sources, next_task}`; a retrieval item is `{id, query, source, heading}` |
 | `EvalRun`, `ItemResult`, `LayerScore` | evals.suite | a run is `{id, started, provider, model, items: [ItemResult], metrics: {name: value}, cost_usd, seconds}`; an item result holds the answer, the passages it read and one `LayerScore{name, score, passed, detail}` per check |
 | `Judge`, `Verdict` | evals.judge | `judge(question, answer, passages, reference) -> Verdict{faithfulness: 0..3, correctness: 0..3, reason}` through `structured()`, purpose `eval.judge` |
@@ -331,6 +345,16 @@ call, the last carrying tokens and cost. `GET /api/traces` returns the most rece
 traces as trees and the PWA shows the last one under the tutor's answer, which is how
 "why did that take nine seconds" is answered: by reading which span took eight of
 them. With an OTLP endpoint configured the same spans go to Jaeger or Langfuse.
+
+**Scaffold a stage.** `POST /api/projects/{id}/scaffold?stage_id` (or `assembler
+scaffold <root>`, or the `scaffold_stage` tool). For each task of the stage the
+skeleton directory is walked and every file is written into the project at the same
+relative path, `<project>` replaced by the package in the path and the text; a task
+without a skeleton gets a stub deliverable with the task's description in it. Existing
+files are kept, so running it again after the user has started a task changes
+nothing. The `ScaffoldReport` lists both, and each created file is published as
+`scaffold.created`. The skeleton's tests fail until the task is done, which is how the
+user knows what to write and the gate knows when it is written.
 
 **Run a gate.** `POST /api/projects/{id}/gate`. The gate runner executes each check
 against the target repository, publishing one event per check, and stores the result.
@@ -448,7 +472,7 @@ tests for regression, and is the lesson for one stage.
 | 3 | Retrieval | Corpus ingestion with layout-aware and parent-child chunking, a chunk index in memory and in Postgres (full-text and pgvector), two-pass hybrid search with reciprocal rank fusion and a reranker, the tutor grounded on retrieved passages with expanded citations, corpus and search views in the PWA and as MCP tools | 3 (second half) |
 | 4 | Production | Hardened image with the migrations and corpus inside, compose profile that runs it beside the stores, kind cluster config and Kubernetes manifests with probes, Redis exact and semantic caches on the tutor with memory fallback, resilient providers with timeouts and circuit breakers, idempotent project creation, `/ready`, breaker and cache views in `/health` and the PWA | 4 |
 | 5 | Operations | Golden datasets for the tutor and for retrieval, the three evaluation layers over the provider protocol with a DeepEval adapter, judge calibration against labels, run records with a committed baseline and a gate that fails on threshold or regression, the `evals.yml` workflow, the `eval_threshold` gate check, OpenTelemetry traces with an in-process store, `/api/traces` and OTLP export (Jaeger profile), the `auto` router with confidence cascade, `/api/operations` with budgets, trace and budget views in the PWA, `docs/operations.md` | 5 |
-| 6 | Pilot | The assembler guides the lending document compliance service (§9) through all five stages; engineering write-up | all |
+| 6 | Pilot | Task skeletons for every task under `curriculum/skeletons/`, the scaffold operation (CLI, route, MCP tool, PWA), `docs/pilot.md` as the guided walk; the pilot repository (§9) started by the assembler: its design, the regulation corpus with the script that fetches it, the first golden notices, the write-up outline and the stage 1 skeletons, registered as a project with its pipeline paused at stage 1 | all |
 
 ## 9. Pilot project: lending document compliance
 
@@ -469,6 +493,40 @@ thousand documents, failure modes, and trade-offs.
 It is chosen over a chat wrapper because it solves one concrete operational problem,
 and over the other candidates because the regulation corpus is public and the domain
 research already exists in the fintech suite's lending design.
+
+The pilot lives in its own repository, `lendcheck` (package `lendcheck`), beside this
+one. The assembler starts it and then guides it, which is the division of §4 applied
+to a whole project:
+
+- **What the assembler provides.** The pilot's design document (the requirement
+  checklist drawn from §1002.9 with one citation per requirement, the schemas, the
+  pipeline, the API and the tools), the regulation corpus as markdown converted from
+  the eCFR's versioned XML by a script that pins the issue date, a starter golden set
+  of synthetic adverse action notices each labelled with the requirement it breaks,
+  the outline of the engineering write-up with the method for every number it will
+  report, and the stage 1 skeletons through `assembler scaffold`. None of it is the
+  key code of a task.
+- **What the user writes.** Every deliverable in `curriculum/stages.yaml`, in the
+  pilot's terms: the service and its typed resources, the provider layer, the
+  extraction schema and the structured call that fills it, the LangGraph pipeline
+  from document to findings, the chunking of the regulation and the retrieval over it,
+  the caches and safeguards, the three evaluation layers over the golden notices, the
+  traces, the router and the budgets. The write-up's numbers come from that code.
+- **How it is guided.** The pilot is a project in the assembler; its pipeline runs
+  the stage gates, the coach hints on a failure, and `docs/pilot.md` is the walk
+  through the five stages with the pilot-specific twist of each one. The pilot's
+  `docs/` is added to the tutor's corpus so questions about the pilot's own design
+  are grounded on it.
+
+The requirement checklist of the first pass, each with its citation, is in the
+pilot's design document; in short: the action taken, the creditor's name and address,
+the ECOA notice, the name and address of the administering agency, specific principal
+reasons or the disclosure of the right to request them with a contact, and the thirty
+day timing, all from 12 CFR 1002.9(a) and (b). Regulation Z's closed-end disclosure
+sections (§1026.17, §1026.18, §1026.22) are in the corpus so the second document type
+can follow without a new ingestion. The credit score disclosure that the Fair Credit
+Reporting Act adds to a notice is out of the first pass because its text is statute,
+not regulation, and the eCFR does not carry it.
 
 ## 10. Decisions
 
@@ -519,3 +577,9 @@ re-deriving them.
 | 2026-11-27 | The router is a provider named `auto` that cascades structured calls on the small model's own confidence and routes streams once by prompt length and purpose; a failed escalation leaves the small answer standing | A cascade needs no trained classifier and uses a signal the draft already carries; a stream cannot be recalled once started; and a router that turns an unfunded frontier model into an error would make routing worse than no routing |
 | 2026-11-27 | Budgets are three settings (cost per question, latency p95, availability) measured over the process lifetime from the ledger and a request log, reported at `/api/operations` | The numbers that matter are per question, not per call, so the service derives them from what it already records rather than adding a metrics store; a process-lifetime window is honest about what one replica can know |
 | 2026-11-27 | Spans are opened by the service, the retriever, the cache and the resilient provider, never by the tutor or the raw providers | The wrapping layers already see every call, so instrumenting them once covers both providers and every future one; the tutor stays about prompts |
+| 2026-11-27 | Task skeletons are files under `curriculum/skeletons/<stage>/<task>/` mirroring the project tree, with `<project>` substituted; scaffolding never overwrites and is explicit, not a side effect of a stage opening | Plain files are what the user will read and edit, so templating beyond one placeholder would hide the lesson; never overwriting makes the operation safe to repeat over the user's work; an implicit write when a stage opens would change the user's repository without being asked |
+| 2026-11-27 | A skeleton gives docstrings, signatures and failing tests, not bodies; boilerplate the curriculum does not teach (the CI workflow, `pyproject.toml`) is given whole | The red tests are the brief and the gate's criterion in one; a Protocol or a workflow file is not where retention comes from. The stub for a task without a skeleton carries the task's description so that no deliverable starts from an empty file |
+| 2026-11-27 | The pilot repository is `~/development/lendcheck`, package `lendcheck`, started by the assembler with its design, corpus, starter golden set, write-up outline and stage 1 skeletons; every stage deliverable is left to the user | The name is short and says what it does; a repository inside the fintech suite was the alternative and would mix a Python pilot into a gBASIC suite. What the assembler provides is the frame the stages need; what it leaves is the key code, as §4 requires |
+| 2026-11-27 | The pilot's corpus is 12 CFR part 1002 whole and §§1026.17, 1026.18 and 1026.22 as markdown, converted from the eCFR versioner API's XML at a pinned issue date by a script kept in the repository | The eCFR is the authoritative public text and its XML carries the section and paragraph layout that layout-aware chunking needs; pinning the date makes the golden set reproducible when the regulation changes; copying text by hand was the alternative and would have no provenance |
+| 2026-11-27 | The starter golden set is six synthetic adverse action notices, one compliant and five each breaking one requirement of §1002.9; extending it with the failure modes the service shows is the stage 5 task | A set built from the regulation covers the known defects; the ones the service produces cannot be written before it exists. Real notices were the alternative and are personal data |
+| 2026-11-27 | The Fair Credit Reporting Act's credit score disclosure is outside the pilot's first pass | Its text is statute (15 U.S.C. 1681m), which the eCFR does not carry; adding it means a second corpus source and belongs to a later pass |

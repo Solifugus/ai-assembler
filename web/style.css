@@ -145,3 +145,4 @@ select { font: inherit; background: var(--blue-deep); color: var(--white); borde
 #detail-run .hint li { margin: 2px 0; }
 #detail-run .checkpoints { color: var(--grey); font-size: 13px; margin-top: 6px; }
 #detail-run button { margin-top: 6px; }
+#detail-gate button { margin: 6px 6px 0 0; }

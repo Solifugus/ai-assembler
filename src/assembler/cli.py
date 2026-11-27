@@ -1,4 +1,5 @@
-"""Command line: `assembler serve | stages | check | migrate | mcp | ingest | search | evals`."""
+"""Command line: `assembler serve | stages | check | scaffold | migrate | mcp | ingest |
+search | evals`."""
 
 import asyncio
 from pathlib import Path
@@ -70,6 +71,29 @@ def check(
         typer.echo(f"{'PASS' if c.passed else 'FAIL'}  {c.description}")
     typer.echo(f"gate {'passed' if result.passed else 'failed'}: {found.title}")
     raise typer.Exit(0 if result.passed else 1)
+
+
+@app.command()
+def scaffold(
+    project: Path = typer.Argument(..., help="Root of the target project."),
+    stage: str = typer.Option("1-foundation", help="Stage id whose task skeletons to write."),
+    package: str = typer.Option("project", help="Python package name that `<project>` stands for."),
+) -> None:
+    """Write a stage's task skeletons into a project. Files already there are kept."""
+    from assembler.pipeline.scaffold import scaffold as scaffold_stage
+
+    log.configure()
+    settings = get_settings()
+    curriculum = load_curriculum(settings.curriculum)
+    found = curriculum.get(stage)
+    if found is None:
+        raise typer.BadParameter(f"no stage {stage}")
+    report = asyncio.run(scaffold_stage(found, project.resolve(), package, settings.skeletons_dir))
+    for path in report.created:
+        typer.echo(f"created  {path}")
+    for path in report.kept:
+        typer.echo(f"kept     {path}")
+    typer.echo(f"{len(report.created)} created, {len(report.kept)} kept for {found.title}")
 
 
 @app.command()

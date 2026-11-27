@@ -94,6 +94,11 @@ function renderDetail() {
 		gate.append(div);
 	});
 	if (state.selectedProject) {
+		const scaffoldBtn = document.createElement("button");
+		scaffoldBtn.textContent = `Scaffold stage ${stage.id.split("-")[0]} into ${state.selectedProject.name}`;
+		scaffoldBtn.title = "Write the task skeletons (docstrings, signatures, failing tests); files already there are kept";
+		scaffoldBtn.onclick = scaffoldStage;
+		gate.append(scaffoldBtn);
 		const btn = document.createElement("button");
 		btn.textContent = `Run gate for ${state.selectedProject.name}`;
 		btn.onclick = runGate;
@@ -379,6 +384,18 @@ async function runPipeline() {
 	refreshUsage();
 }
 
+async function scaffoldStage() {
+	const project = state.selectedProject;
+	const stage = state.selectedStage;
+	if (!project || !stage) return;
+	try {
+		const report = await api(`/api/projects/${project.id}/scaffold?stage_id=${stage.id}`, { method: "POST" });
+		logEvent("scaffold.report", { payload: { created: report.created.length, kept: report.kept.length } });
+	} catch (e) {
+		logEvent("error", { payload: { message: e.message } });
+	}
+}
+
 async function runGate() {
 	const project = state.selectedProject;
 	const stage = state.selectedStage;
@@ -510,7 +527,7 @@ function listen() {
 	const source = new EventSource("/api/events");
 	source.onopen = () => $("status").classList.add("live");
 	source.onerror = () => $("status").classList.remove("live");
-	const types = ["hello", "project.created", "gate.started", "gate.check", "gate.finished", "run.started", "run.node", "run.finished", "tutor.asked", "tutor.answered", "model.usage", "corpus.document", "corpus.ingested", "retrieval.search", "cache.hit", "router.routed", "evals.item", "evals.finished"];
+	const types = ["hello", "project.created", "gate.started", "gate.check", "gate.finished", "run.started", "run.node", "run.finished", "tutor.asked", "tutor.answered", "model.usage", "corpus.document", "corpus.ingested", "retrieval.search", "cache.hit", "router.routed", "evals.item", "evals.finished", "scaffold.created", "scaffold.finished"];
 	for (const type of types) {
 		source.addEventListener(type, (e) => {
 			const data = JSON.parse(e.data);

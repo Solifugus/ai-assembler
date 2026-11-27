@@ -1,0 +1,38 @@
+# Stage 1, task "Make the tests run on every push" (lesson 1, §5). Lint and tests on
+# every push and pull request; a red build blocks the merge. The Postgres service is
+# here so the migration test runs in CI too. The evaluation gate of stage 5 joins this
+# repository as its own workflow, evals.yml.
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: <project>
+          POSTGRES_PASSWORD: <project>
+          POSTGRES_DB: <project>
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U <project>"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://<project>:<project>@localhost:5432/<project>
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --frozen --all-extras
+      - run: uv run ruff check
+      - run: uv run ruff format --check
+      - run: uv run pytest -q

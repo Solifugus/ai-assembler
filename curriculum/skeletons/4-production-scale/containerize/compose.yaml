@@ -1,0 +1,17 @@
+# Stage 4 (lesson 4, §1). The service beside its stores: Postgres with pgvector and
+# Redis 8, with health checks, and the app under a profile so `podman compose up -d`
+# starts the stores alone for development and `--profile app` adds the image. The app
+# reaches the host's Ollama through host.containers.internal.
+#
+# services:
+#   postgres:
+#     image: pgvector/pgvector:pg17
+#     ...
+#   redis:
+#     image: redis:8-alpine
+#     ...
+#   <project>:
+#     profiles: [app]
+#     build: .
+#     ...
+services: {}

@@ -51,6 +51,7 @@ The tools:
 |---|---|
 | `list_stages`, `get_stage`, `read_lesson` | The curriculum and the teaching text |
 | `list_projects`, `create_project` | Projects the assembler guides |
+| `scaffold_stage` | A stage's task skeletons written into the project; existing files kept |
 | `run_gate` | One stage's gate against a project |
 | `run_pipeline`, `pipeline_status` | Start or continue the checkpointed run; where it stands |
 | `ask_tutor` | A typed, cited answer about a stage |

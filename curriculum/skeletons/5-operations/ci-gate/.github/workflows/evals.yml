@@ -1,0 +1,51 @@
+# Stage 5, task "Block regressions in CI" (lesson 5, §5). Two jobs. The model-free
+# layers always run; the model layers run only when the workflow has a model to call:
+# an ANTHROPIC_API_KEY secret or an OLLAMA_URL repository variable. Without either the
+# job says it skipped them. A gate that silently passes without calling a model is worse
+# than none; a gate that needs a paid key on every push blocks an unfunded repository.
+name: evals
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  model-free:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --frozen --all-extras
+      - run: uv run python -m evals.suite --layers deterministic,retrieval   # TODO: your flag for the model-free layers
+      - run: uv run python -m evals.suite --gate
+
+  full:
+    runs-on: ubuntu-latest
+    needs: model-free
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OLLAMA_URL: ${{ vars.OLLAMA_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --frozen --all-extras
+      - name: Run the model layers, or say why not
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$OLLAMA_URL" ]; then
+            echo "::notice::model layers skipped: no ANTHROPIC_API_KEY secret or OLLAMA_URL variable"
+            exit 0
+          fi
+          uv run python -m evals.suite
+          uv run python -m evals.suite --gate
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evals-runs
+          path: evals/runs/
+          if-no-files-found: ignore

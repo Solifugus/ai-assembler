@@ -20,6 +20,7 @@ from assembler.observability import Trace
 from assembler.pipeline.gates import GateResult
 from assembler.pipeline.graph import RunHistory, RunInProgress, RunStatus
 from assembler.pipeline.projects import Project, ProjectCreate
+from assembler.pipeline.scaffold import ScaffoldReport
 from assembler.pipeline.stages import Stage, StageSummary
 from assembler.retrieval import CorpusStatus, Hit, IngestReport
 from assembler.safeguards import UpstreamError
@@ -129,13 +130,19 @@ def create_app(
         stage = stage_or_404(stage_id or project.current_stage)
         return await assembler.run_gate(project, stage)
 
+    @app.post("/api/projects/{project_id}/scaffold", response_model=ScaffoldReport)
+    async def scaffold_stage(project_id: str, stage_id: str | None = None) -> ScaffoldReport:
+        """Writes the stage's task skeletons into the project; files already there are kept."""
+        project = await project_or_404(project_id)
+        stage = stage_or_404(stage_id or project.current_stage)
+        return await assembler.scaffold(project, stage)
+
     @app.post("/api/projects/{project_id}/run", response_model=RunStatus)
     async def run_pipeline(project_id: str) -> RunStatus:
         """Starts the project's pipeline run, or resumes it from its checkpoint."""
         project = await project_or_404(project_id)
-        assert assembler.runner is not None
         try:
-            return await assembler.runner.run(project)
+            return await assembler.run_pipeline(project)
         except RunInProgress as e:
             raise HTTPException(409, str(e)) from None
 

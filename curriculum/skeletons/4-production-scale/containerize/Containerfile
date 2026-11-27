@@ -1,0 +1,17 @@
+# Stage 4, task "Build the image and run it under compose" (lesson 4, §1). Two stages:
+# a build stage where uv resolves and installs into a virtualenv, and a slim runtime
+# stage that copies only that virtualenv and the files the service reads at run time.
+# A non-root user, a HEALTHCHECK on /health, migrations inside the image so a fresh
+# container migrates itself. Keep the image small: no compilers, no test files.
+#
+# FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS build
+# WORKDIR /app
+# COPY pyproject.toml uv.lock README.md ./
+# COPY src ./src
+# RUN uv sync --frozen --no-dev --no-editable
+#
+# FROM python:3.12-slim-bookworm
+# ... non-root user, COPY --from=build /app/.venv, COPY migrations, ENV PATH, USER,
+# EXPOSE, HEALTHCHECK, CMD
+#
+# The stage gate builds this file: `podman build -q -t gate-check .`
