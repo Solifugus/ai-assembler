@@ -19,6 +19,7 @@ from assembler.pipeline.gates import GateResult
 from assembler.pipeline.graph import RunHistory, RunStatus
 from assembler.pipeline.projects import Project, ProjectCreate
 from assembler.pipeline.stages import Stage, StageSummary
+from assembler.retrieval import CorpusStatus, Hit, IngestReport
 from assembler.service import Assembler
 from assembler.tutor import TutorAnswer
 
@@ -26,9 +27,10 @@ INSTRUCTIONS = """ai-assembler guides an AI-engineering project through five sta
 a lesson, tasks and an automated gate. Use list_stages and get_stage to see the curriculum, \
 read_lesson for the teaching text, create_project to register a repository, run_gate to check \
 one stage, run_pipeline to run the current gate and open the next stage (it pauses at each \
-opened stage; call it again to continue), pipeline_status for where a run stands, and \
-ask_tutor for a grounded, typed answer about a stage. The tutor never writes a task's \
-deliverable; the learner does."""
+opened stage; call it again to continue), pipeline_status for where a run stands, \
+ask_tutor for a grounded, typed answer about a stage, and search_corpus for the passages \
+of the lessons, design document and notes that match a query (ingest_corpus re-reads \
+them). The tutor never writes a task's deliverable; the learner does."""
 
 
 def build_mcp_server(assembler: Assembler, *, own_lifecycle: bool) -> MCPServer:
@@ -95,6 +97,21 @@ def build_mcp_server(assembler: Assembler, *, own_lifecycle: bool) -> MCPServer:
     @server.tool(description="Ask the tutor about a stage; the answer cites the lesson.")
     async def ask_tutor(stage_id: str, question: str, provider: str | None = None) -> TutorAnswer:
         return await assembler.ask(assembler.stage(stage_id), question, provider)
+
+    @server.tool(
+        description="Hybrid search over the lessons, design document and notes: the top "
+        "passages with the rank each pass (lexical, dense) gave them."
+    )
+    async def search_corpus(query: str, k: int = 6) -> list[Hit]:
+        return await assembler.search(query, k=max(1, min(k, 50)))
+
+    @server.tool(description="Re-read the corpus into the index; unchanged documents are skipped.")
+    async def ingest_corpus() -> IngestReport:
+        return await assembler.ingest()
+
+    @server.tool(description="What the corpus index holds: documents, chunks, embedded chunks.")
+    async def corpus_status() -> CorpusStatus:
+        return await assembler.corpus()
 
     @server.tool(description="Model usage so far: calls, tokens and cost by model.")
     async def usage() -> UsageReport:

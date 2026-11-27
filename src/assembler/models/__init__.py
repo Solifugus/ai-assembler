@@ -26,6 +26,7 @@ def build_providers(settings: Settings) -> dict[str, Provider]:
             settings.ollama_model,
             base_url=settings.ollama_url,
             embed_model=settings.ollama_embed_model,
+            num_ctx=settings.ollama_num_ctx,
         ),
     }
 

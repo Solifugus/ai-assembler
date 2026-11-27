@@ -12,13 +12,7 @@ from tests.fakes import FakeProvider
 GOOD_ANSWER = json.dumps(
     {
         "answer": "Use SSE for server-to-client streaming.",
-        "citations": [
-            {
-                "stage": "1-foundation",
-                "heading": "3. Streaming: SSE and WebSockets",
-                "text": "SSE is plain HTTP.",
-            }
-        ],
+        "citations": [1, 99],  # 99 is not a shown passage and must be dropped
         "next_task": "streaming-endpoint",
         "confidence": 0.9,
     }
@@ -67,6 +61,10 @@ stages:
 def settings() -> Settings:
     s = get_settings()
     s.store = "memory"
+    s.ingest_on_start = False  # tests ingest explicitly; see test_retrieval.py
+    s.embed_provider = "fake"
+    s.embedding_dimensions = 64
+    s.reranker = "none"
     return s
 
 

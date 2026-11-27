@@ -15,6 +15,7 @@ from assembler.api.app import create_app
 from assembler.db import Database
 from assembler.pipeline.gates import CheckResult, GateResult
 from assembler.pipeline.projects import PostgresProjectStore, ProjectCreate
+from assembler.retrieval import HybridRetriever, Ingester, NoReranker, PostgresIndex
 from tests.conftest import GOOD_HINT
 from tests.fakes import FakeProvider
 
@@ -38,7 +39,7 @@ async def database(settings):
 
 async def test_migrations_apply_once(database):
     applied = await database.migrate()
-    assert applied == ["001_projects.sql"]
+    assert applied == ["001_projects.sql", "002_retrieval.sql"]
     assert await database.migrate() == []
 
 
@@ -95,3 +96,42 @@ async def test_service_runs_on_postgres_with_checkpoints(database, mini_settings
         assert status["outcome"] == "failed"
         assert status["hint"]["task"] == "second-task"
         assert client.get(f"/api/projects/{project['id']}").json()["current_stage"] == "2-second"
+
+
+async def test_postgres_index_hybrid_search(database, settings, tmp_path):
+    """Full-text and pgvector in the same schema, through the same retriever as the memory index."""
+    await database.migrate()
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (notes / "sse.md").write_text(
+        "# Streaming\n\n## Server-sent events\n\nSSE is plain HTTP and reconnects itself.\n\n"
+        "## WebSockets\n\nA WebSocket is two-way and needs its own client library.\n"
+    )
+    (notes / "db.md").write_text("# Database\n\nPostgres holds projects and gate results.\n")
+    fake = FakeProvider(embed_dim=768)
+    index = PostgresIndex(database)
+    ingester = Ingester(index, fake, settings_ledger(settings), roots=[notes], dimensions=768)
+    report = await ingester.run()
+    assert report.documents == 2 and report.chunks == 3 and report.embedded == 3
+    assert (await ingester.run()).unchanged == 2
+
+    retriever = HybridRetriever(index, fake, NoReranker(), settings_ledger(settings))
+    hits = await retriever.search("does SSE reconnect", k=2)
+    assert hits[0].heading == "Streaming > Server-sent events"
+    assert hits[0].lexical_rank == 1 and hits[0].dense_rank is not None
+    assert hits[0].source.endswith("sse.md")
+
+    status = await index.stats()
+    assert (status.documents, status.chunks, status.embedded) == (2, 3, 3)
+    (notes / "db.md").unlink()
+    assert (await ingester.run()).removed == 1
+    assert (await index.stats()).documents == 1
+
+
+def settings_ledger(settings):
+    from assembler.models.ledger import UsageLedger
+
+    async def ignore(usage):
+        pass
+
+    return UsageLedger(ignore)

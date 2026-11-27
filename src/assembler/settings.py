@@ -39,7 +39,23 @@ class Settings(BaseSettings):
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.2:3b"
     ollama_embed_model: str = "nomic-embed-text"
+    ollama_num_ctx: int = 8192  # Ollama's default window is too small for grounded prompts
     structured_max_attempts: int = 3
+
+    # Retrieval. The lessons and the design document are always in the corpus;
+    # corpus_dirs adds directories of the user's own notes. Embeddings come from the
+    # provider named here (the Claude API has none). The embedding dimension is fixed by
+    # migrations/002_retrieval.sql; a different model means a new migration.
+    corpus_dirs: list[Path] = []
+    embed_provider: str = "ollama"
+    embedding_dimensions: int = 768
+    reranker: Literal["llm", "cross-encoder", "none"] = "llm"
+    rerank_provider: str | None = None  # None: the default provider
+    cross_encoder_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    retrieval_candidates: int = 20  # first pass size per signal, before fusion
+    rerank_candidates: int = 10  # how many fused candidates the reranker reads
+    retrieval_k: int = 6  # passages the tutor reads
+    ingest_on_start: bool = True
 
 
 def get_settings() -> Settings:

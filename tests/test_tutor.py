@@ -13,12 +13,15 @@ def test_tutor_ask_returns_typed_answer_and_records_usage(client, fake):
     assert res.status_code == 200, res.text
     body = res.json()
     assert body["next_task"] == "streaming-endpoint"
-    assert body["citations"][0]["heading"].startswith("3. Streaming")
-    # The lesson and the task list are in the system prompt the provider received.
-    assert fake.calls[0][0] == "structured"
+    # The corpus is empty, so the lesson's own sections were the passages: [1] is real, [99] is not.
+    assert [c["ref"] for c in body["citations"]] == [1]
+    assert body["citations"][0]["source"].endswith("1-foundation/lesson.md")
+    assert body["passages"] > 1
+    # The question is embedded for the dense pass, then the typed answer is requested.
+    assert [c[0] for c in fake.calls] == ["embed", "structured"]
     usage = client.get("/api/usage").json()
-    assert usage["totals"]["calls"] == 1
-    assert usage["recent"][0]["purpose"] == "tutor.ask"
+    assert usage["totals"]["calls"] == 2
+    assert [u["purpose"] for u in usage["recent"]] == ["retrieval.query", "tutor.ask"]
 
 
 def test_tutor_ask_rejects_unknown_stage_or_provider(client):
@@ -57,7 +60,8 @@ def test_tutor_ask_reports_failure_after_retries(settings):
     ) as c:
         res = c.post("/api/tutor/ask", json={"stage": "1-foundation", "question": "?"})
         assert res.status_code == 502
-        assert c.get("/api/usage").json()["totals"]["calls"] == 2
+        recent = c.get("/api/usage").json()["recent"]
+        assert sum(1 for u in recent if u["purpose"] == "tutor.ask") == 2
 
 
 def test_tutor_explain_streams_tokens_then_done(client):

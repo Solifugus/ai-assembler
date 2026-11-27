@@ -26,11 +26,13 @@ class OllamaProvider:
         *,
         base_url: str = "http://localhost:11434",
         embed_model: str = "nomic-embed-text",
+        num_ctx: int = 8192,
         timeout_seconds: float = 300,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.model = model
         self.embed_model = embed_model
+        self.num_ctx = num_ctx
         self._client = client or httpx.AsyncClient(base_url=base_url, timeout=timeout_seconds)
 
     def _usage(self, body: dict, started: float, purpose: str, model: str | None = None) -> Usage:
@@ -48,7 +50,15 @@ class OllamaProvider:
         messages = [{"role": "user", "content": prompt}]
         if system:
             messages.insert(0, {"role": "system", "content": system})
-        return {"model": self.model, "messages": messages, "stream": stream, "think": False}
+        return {
+            "model": self.model,
+            "messages": messages,
+            "stream": stream,
+            "think": False,
+            # Ollama's default context window (4096 or less) silently truncates a grounded
+            # prompt from the front, which drops the system prompt first.
+            "options": {"num_ctx": self.num_ctx},
+        }
 
     async def complete(
         self, prompt: str, *, system: str | None = None, purpose: str = ""
@@ -86,7 +96,7 @@ class OllamaProvider:
         started = time.perf_counter()
         request = self._request(prompt, system, stream=False)
         request["format"] = schema.model_json_schema()
-        request["options"] = {"temperature": 0}
+        request["options"]["temperature"] = 0
         response = await self._client.post("/api/chat", json=request)
         response.raise_for_status()
         body = response.json()

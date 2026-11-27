@@ -9,6 +9,8 @@ const state = {
 	explaining: null,
 	run: null,       // RunHistory for the selected project
 	running: false,
+	corpus: null,    // CorpusStatus
+	ingesting: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -168,6 +170,58 @@ function renderUsage(report) {
 	$("usage").textContent = `${t.calls} calls · ${tokens.toLocaleString()} tok · $${t.cost_usd.toFixed(4)}`;
 }
 
+function renderCorpus() {
+	const el = $("corpus");
+	const c = state.corpus;
+	el.classList.toggle("busy", state.ingesting);
+	if (state.ingesting) { el.textContent = "ingesting…"; return; }
+	el.textContent = c ? `${c.documents} docs · ${c.chunks} chunks${c.embedded < c.chunks ? ` (${c.embedded} embedded)` : ""}` : "corpus ?";
+}
+
+async function refreshCorpus() {
+	try { state.corpus = await api("/api/corpus"); } catch (e) { state.corpus = null; }
+	renderCorpus();
+}
+
+async function ingest() {
+	if (state.ingesting) return;
+	state.ingesting = true;
+	renderCorpus();
+	try {
+		const r = await api("/api/corpus/ingest", { method: "POST" });
+		logEvent("corpus.ingested", { payload: r });
+	} catch (e) {
+		logEvent("error", { payload: { message: e.message } });
+	}
+	state.ingesting = false;
+	await refreshCorpus();
+	refreshUsage();
+}
+
+function renderHits(hits) {
+	const box = $("search-hits");
+	box.innerHTML = hits.length ? "" : `<div class="meta">No passages matched.</div>`;
+	hits.forEach((h, i) => {
+		const div = document.createElement("div");
+		div.className = "hit";
+		const source = h.source.split("/").slice(-2).join("/");
+		div.innerHTML = `<b>[${i + 1}] ${h.heading}</b> · ${source} · <span class="ranks">lexical ${h.lexical_rank ?? "–"} · dense ${h.dense_rank ?? "–"} · score ${h.score.toFixed(2)}</span><p></p>`;
+		div.querySelector("p").textContent = h.text.slice(0, 300) + (h.text.length > 300 ? "…" : "");
+		box.append(div);
+	});
+}
+
+async function search(q) {
+	const box = $("search-hits");
+	box.innerHTML = `<div class="busy">Searching…</div>`;
+	try {
+		renderHits(await api(`/api/search?${new URLSearchParams({ q, k: 6 })}`));
+	} catch (e) {
+		box.innerHTML = `<div class="meta">${e.message}</div>`;
+	}
+	refreshUsage();
+}
+
 function describeCheck(check) {
 	if (check.kind === "path_exists") return `${check.path} exists`;
 	if (check.kind === "command") return `\`${check.run}\` succeeds`;
@@ -282,12 +336,14 @@ async function ask(question) {
 		for (const c of a.citations) {
 			const div = document.createElement("div");
 			div.className = "citation";
-			div.innerHTML = `<b>${c.heading}</b> — ${c.text}`;
+			const source = c.source.split("/").slice(-2).join("/");
+			div.innerHTML = `<span class="ref">[${c.ref}]</span><b>${c.heading}</b> · ${source}<br>`;
+			div.append(document.createTextNode(c.text));
 			box.append(div);
 		}
 		const meta = document.createElement("div");
 		meta.className = "meta";
-		meta.textContent = `confidence ${(a.confidence * 100).toFixed(0)}%` + (a.next_task ? ` · next task: ${a.next_task}` : "");
+		meta.textContent = `confidence ${(a.confidence * 100).toFixed(0)}% · ${a.passages} passages read` + (a.next_task ? ` · next task: ${a.next_task}` : "");
 		box.append(meta);
 	} catch (e) {
 		box.innerHTML = `<div class="meta">${e.message}</div>`;
@@ -321,6 +377,13 @@ $("tutor-form").onsubmit = (e) => {
 	const form = new FormData(e.target);
 	ask(form.get("question"));
 };
+
+$("search-form").onsubmit = (e) => {
+	e.preventDefault();
+	search(new FormData(e.target).get("q"));
+};
+
+$("corpus").onclick = ingest;
 
 async function refreshProjects() {
 	state.projects = await api("/api/projects");
@@ -356,7 +419,7 @@ function listen() {
 	const source = new EventSource("/api/events");
 	source.onopen = () => $("status").classList.add("live");
 	source.onerror = () => $("status").classList.remove("live");
-	const types = ["hello", "project.created", "gate.started", "gate.check", "gate.finished", "run.started", "run.node", "run.finished", "tutor.asked", "tutor.answered", "model.usage"];
+	const types = ["hello", "project.created", "gate.started", "gate.check", "gate.finished", "run.started", "run.node", "run.finished", "tutor.asked", "tutor.answered", "model.usage", "corpus.document", "corpus.ingested", "retrieval.search"];
 	for (const type of types) {
 		source.addEventListener(type, (e) => {
 			const data = JSON.parse(e.data);
@@ -367,6 +430,7 @@ function listen() {
 			}
 			logEvent(type, data);
 			if (type === "gate.finished") refreshProjects();
+			if (type === "corpus.ingested") refreshCorpus();
 		});
 	}
 }
@@ -382,6 +446,7 @@ function listen() {
 	renderModels();
 	renderStages();
 	refreshUsage();
+	refreshCorpus();
 	await refreshProjects();
 	if (state.stages.length) await selectStage(state.stages[0].id);
 	listen();

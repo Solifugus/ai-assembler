@@ -1,4 +1,4 @@
-"""Command line: `assembler serve | stages | check | migrate | mcp`."""
+"""Command line: `assembler serve | stages | check | migrate | mcp | ingest | search`."""
 
 import asyncio
 from pathlib import Path
@@ -95,6 +95,66 @@ def mcp() -> None:
     log.configure()  # stderr; stdout belongs to the protocol
     server = build_mcp_server(Assembler(get_settings()), own_lifecycle=True)
     server.run("stdio")
+
+
+@app.command()
+def ingest() -> None:
+    """Read the lessons, design document and notes into the corpus index."""
+    from assembler.service import Assembler
+
+    log.configure()
+    settings = get_settings()
+    settings.ingest_on_start = False
+
+    async def go():
+        assembler = Assembler(settings)
+        await assembler.start()
+        try:
+            report = await assembler.ingest()
+            status = await assembler.corpus()
+        finally:
+            await assembler.stop()
+        return report, status
+
+    report, status = asyncio.run(go())
+    typer.echo(
+        f"{report.documents} changed, {report.unchanged} unchanged, {report.removed} removed; "
+        f"{report.chunks} chunks, {report.embedded} embedded, {len(report.errors)} errors "
+        f"in {report.seconds}s"
+    )
+    for error in report.errors:
+        typer.echo(f"  error: {error}")
+    typer.echo(f"index {status.index}: {status.documents} documents, {status.chunks} chunks")
+
+
+@app.command()
+def search(
+    query: str = typer.Argument(..., help="What to look for."),
+    k: int = typer.Option(6, help="How many passages."),
+) -> None:
+    """Two-pass hybrid search over the corpus; shows each pass's rank for every hit."""
+    from assembler.service import Assembler
+
+    log.configure()
+    settings = get_settings()
+    settings.ingest_on_start = False
+
+    async def go():
+        assembler = Assembler(settings)
+        await assembler.start()
+        try:
+            return await assembler.search(query, k=k)
+        finally:
+            await assembler.stop()
+
+    for i, hit in enumerate(asyncio.run(go()), start=1):
+        ranks = f"lexical {hit.lexical_rank or '-'} · dense {hit.dense_rank or '-'}"
+        typer.echo(
+            f"[{i}] {Path(hit.source).name} § {hit.heading}  ({ranks}, score {hit.score:.2f})"
+        )
+        typer.echo(
+            "    " + hit.text[:200].replace("\n", " ") + ("…" if len(hit.text) > 200 else "")
+        )
 
 
 if __name__ == "__main__":

@@ -111,6 +111,16 @@ select { font: inherit; background: var(--blue-deep); color: var(--white); borde
 #tutor-answer, #tutor-explain { margin-top: 10px; max-width: 90ch; }
 #tutor-answer .citation { border-left: 2px solid var(--yellow); padding-left: 8px; margin: 6px 0; color: var(--grey); font-size: 13px; }
 #tutor-answer .citation b { color: var(--white); }
+#tutor-answer .citation .ref { color: var(--yellow); margin-right: 6px; }
+#search { margin-top: 12px; }
+#search summary { cursor: pointer; color: var(--grey); font-size: 13px; }
+#search form { margin-top: 8px; }
+#search-hits .hit { border-left: 2px solid var(--grey); padding-left: 8px; margin: 8px 0; font-size: 13px; }
+#search-hits .hit b { color: var(--white); }
+#search-hits .hit .ranks { color: var(--yellow); }
+#search-hits .hit p { margin: 4px 0 0; color: var(--grey); }
+#corpus { cursor: pointer; }
+#corpus.busy { color: var(--yellow); }
 #tutor-explain { border-top: 1px dashed var(--grey); padding-top: 8px; white-space: pre-wrap; }
 .busy { color: var(--yellow); }
 

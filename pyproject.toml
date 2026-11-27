@@ -20,13 +20,15 @@ dependencies = [
     "langgraph-checkpoint-postgres>=3.2",
     "mcp>=2.3",
     "psycopg[binary,pool]>=3.2",
+    "rank-bm25>=0.2.2",
 ]
 
 [project.optional-dependencies]
 # Each group arrives with the iteration that teaches it (see docs/design.md §8).
 # The model providers (anthropic, httpx) are base dependencies since iteration 1.
 orchestration = []  # graduated into the base dependencies with iteration 2
-retrieval = ["pgvector>=0.3", "rank-bm25>=0.2", "sentence-transformers>=3.0"]
+retrieval = []  # graduated into the base dependencies with iteration 3
+rerank = ["sentence-transformers>=3.0"]  # the cross-encoder reranker; torch, so optional
 production = ["redis>=5.0"]
 operations = ["deepeval>=1.0", "ragas>=0.2", "langfuse>=2.50", "opentelemetry-sdk>=1.27"]
 

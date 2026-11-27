@@ -25,7 +25,8 @@ uv run ruff check          # lint
 ```
 
 The service migrates the database on start (`uv run assembler migrate` does it by
-hand). Without Postgres it runs on a memory store and says so in `/health`.
+hand) and ingests the corpus in the background. Without Postgres it runs on a memory
+store and index and says so in `/health`.
 
 ## Pipeline runs and MCP
 
@@ -34,14 +35,35 @@ and on a pass the next stage opens and the run pauses at a checkpoint in Postgre
 the stage's tasks, then run it again; it resumes from the checkpoint, in this process
 or a later one. On a failed gate the tutor returns a typed hint.
 
-The same operations are MCP tools. Over stdio, for Claude Code or another agent on
-this machine:
+The same operations are MCP tools, over stdio (`assembler mcp`) and at
+`http://localhost:8000/mcp` on the running service.
+
+## Use it from Claude Code
 
 ```sh
 claude mcp add assembler -- uv run --directory "$PWD" assembler mcp
 ```
 
-Over HTTP, the running service serves the same tools at `http://localhost:8000/mcp`.
+Then ask Claude Code to list the stages, register a project, run its pipeline, ask the
+tutor or search the corpus. `docs/claude-code.md` has the details, including why this
+is the cheaper way to put a frontier model on the assembler: a Claude Code subscription
+covers Claude Code, while the `claude` provider below bills API credits per token.
+
+## Retrieval
+
+The tutor grounds every answer on passages retrieved from the lessons, the design
+document and your notes (`ASSEMBLER_CORPUS_DIRS=/path/to/notes`). Documents are chunked
+by heading into parent sections and child paragraphs; children are matched by a lexical
+pass and a vector pass fused by rank, then reranked; the model reads the parents and
+cites passage numbers, which become citations with source and heading.
+
+```sh
+uv run assembler ingest                 # re-read the corpus (unchanged files skipped)
+uv run assembler search "rank fusion"   # the hits with the rank each pass gave them
+ollama pull nomic-embed-text            # the embedding model, once
+```
+
+The app has the same search under the tutor, and the header shows the corpus size.
 
 ## Models
 
@@ -50,7 +72,8 @@ The tutor needs a model provider. Two are built in and selectable in the app:
 - **claude**: the Claude API through the official SDK. Credentials come from
   `ANTHROPIC_API_KEY` (or an `ant auth login` profile). Default model `claude-opus-5-5`.
 - **ollama**: a local model through Ollama at `localhost:11434`. Default `llama3.2:3b`;
-  `ollama pull llama3.2:3b` once.
+  `ollama pull llama3.2:3b` once. Also the embedding provider (`nomic-embed-text`),
+  since the Claude API has no embeddings endpoint.
 
 `ASSEMBLER_DEFAULT_PROVIDER=ollama` makes the local model the default. Every call's
 tokens, latency and cost appear at `/api/usage` and in the app header.
@@ -59,6 +82,7 @@ tokens, latency and cost appear at `/api/usage` and in the app header.
 
 ```
 docs/design.md       the design document; every iteration starts by updating it
+docs/claude-code.md  driving the assembler from Claude Code over MCP
 docs/lessons/        one folder per stage; the lesson is also the tutor's corpus
 curriculum/          stages, tasks and gate checks as data (stages.yaml)
 migrations/          numbered SQL files; applied in order on start

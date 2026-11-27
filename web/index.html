@@ -14,6 +14,7 @@
 		<h1>ai-assembler</h1>
 		<nav>
 			<span id="store" class="meta" title="where projects and checkpoints live"></span>
+			<span id="corpus" class="meta" title="documents · chunks in the retrieval corpus (click to re-ingest)"></span>
 			<span id="usage" class="meta" title="model calls · tokens · cost">0 calls</span>
 			<span id="status" class="status" title="event stream">●</span>
 			<span id="version"></span>
@@ -55,6 +56,14 @@
 			</form>
 			<div id="tutor-answer"></div>
 			<div id="tutor-explain"></div>
+			<details id="search">
+				<summary>Search the corpus (what the tutor would read)</summary>
+				<form id="search-form">
+					<input name="q" placeholder="query" required>
+					<button type="submit">Search</button>
+				</form>
+				<div id="search-hits"></div>
+			</details>
 		</section>
 
 		<section id="events" class="panel wide">

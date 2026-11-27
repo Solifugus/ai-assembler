@@ -58,4 +58,5 @@ async def test_tutor_through_mcp(settings):
         )
         assert answer.structured_content["next_task"] == "streaming-endpoint"
         usage = await mcp_client.call_tool("usage", {})
-        assert usage.structured_content["totals"]["calls"] == 1
+        purposes = [u["purpose"] for u in usage.structured_content["recent"]]
+        assert purposes == ["retrieval.query", "tutor.ask"]

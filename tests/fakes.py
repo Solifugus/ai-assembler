@@ -1,5 +1,7 @@
 """A deterministic Provider for tests: scripted answers, no network."""
 
+import hashlib
+import math
 from collections.abc import AsyncIterator
 
 from pydantic import BaseModel, ValidationError
@@ -12,11 +14,16 @@ class FakeProvider:
     model = "fake-1"
 
     def __init__(
-        self, *, structured_texts: list[str] | None = None, text: str = "hello from fake"
+        self,
+        *,
+        structured_texts: list[str] | None = None,
+        text: str = "hello from fake",
+        embed_dim: int = 64,
     ) -> None:
         self.text = text
         self.structured_texts = list(structured_texts or [])
         self.calls: list[tuple[str, str]] = []
+        self.embed_dim = embed_dim
 
     def _usage(self, purpose: str) -> Usage:
         return Usage(
@@ -54,10 +61,20 @@ class FakeProvider:
         except ValidationError as e:
             raise StructuredOutputError(str(e), text, usage) from e
 
+    def _vector(self, text: str) -> list[float]:
+        """A bag-of-words hashed into `embed_dim` buckets: texts sharing words are close."""
+        vector = [0.0] * self.embed_dim
+        for word in text.lower().split():
+            bucket = int(hashlib.md5(word.encode()).hexdigest(), 16) % self.embed_dim
+            vector[bucket] += 1.0
+        norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+        return [x / norm for x in vector]
+
     async def embed(
         self, texts: list[str], *, purpose: str = ""
     ) -> tuple[list[list[float]], Usage]:
-        return [[0.0, 1.0] for _ in texts], self._usage(purpose)
+        self.calls.append(("embed", f"{len(texts)} texts"))
+        return [self._vector(t) for t in texts], self._usage(purpose)
 
     async def count_tokens(self, prompt: str, *, system: str | None = None) -> int:
         return len(prompt.split())

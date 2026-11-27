@@ -19,6 +19,7 @@ from assembler.pipeline.gates import GateResult
 from assembler.pipeline.graph import RunHistory, RunInProgress, RunStatus
 from assembler.pipeline.projects import Project, ProjectCreate
 from assembler.pipeline.stages import Stage, StageSummary
+from assembler.retrieval import CorpusStatus, Hit, IngestReport
 from assembler.service import Assembler, Health, ModelInfo
 from assembler.settings import Settings, get_settings
 from assembler.tutor import TutorAnswer, TutorQuestion
@@ -130,6 +131,22 @@ def create_app(
         await project_or_404(project_id)
         assert assembler.runner is not None
         return await assembler.runner.history(project_id)
+
+    @app.get("/api/corpus", response_model=CorpusStatus)
+    async def corpus_status() -> CorpusStatus:
+        return await assembler.corpus()
+
+    @app.post("/api/corpus/ingest", response_model=IngestReport)
+    async def corpus_ingest() -> IngestReport:
+        """Re-reads the corpus; unchanged documents are skipped by digest."""
+        return await assembler.ingest()
+
+    @app.get("/api/search", response_model=list[Hit])
+    async def search(q: str, k: int = 6) -> list[Hit]:
+        """Two-pass hybrid search; each hit shows the rank each pass gave it."""
+        if not q.strip():
+            raise HTTPException(400, "q is empty")
+        return await assembler.search(q, k=max(1, min(k, 50)))
 
     @app.get("/api/models", response_model=list[ModelInfo])
     async def list_models() -> list[ModelInfo]:

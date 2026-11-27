@@ -30,7 +30,8 @@ class Database:
         self.schema = schema
         kwargs = {"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row}
         if schema:
-            kwargs["options"] = f"-c search_path={schema}"
+            # The test schema first, then public, where the pgvector extension lives.
+            kwargs["options"] = f"-c search_path={schema},public"
         self.pool = AsyncConnectionPool(
             url, open=False, min_size=1, max_size=5, kwargs=kwargs, timeout=CONNECT_TIMEOUT_SECONDS
         )

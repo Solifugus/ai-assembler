@@ -30,7 +30,21 @@ from assembler.pipeline.projects import (
     ProjectStore,
 )
 from assembler.pipeline.stages import Curriculum, Stage, load_curriculum, read_lesson
-from assembler.settings import Settings
+from assembler.retrieval import (
+    ChunkIndex,
+    CorpusStatus,
+    CrossEncoderReranker,
+    Hit,
+    HybridRetriever,
+    Ingester,
+    IngestReport,
+    LLMReranker,
+    MemoryIndex,
+    NoReranker,
+    PostgresIndex,
+    Reranker,
+)
+from assembler.settings import ROOT, Settings
 from assembler.tutor import Tutor, TutorAnswer
 
 logger = log.get(__name__)
@@ -42,6 +56,7 @@ class Health(BaseModel):
     stages: int
     subscribers: int
     store: str
+    corpus: CorpusStatus | None = None
     started: datetime | None
 
 
@@ -70,12 +85,49 @@ class Assembler:
             settings.lessons_root,
             self.ledger,
             max_attempts=settings.structured_max_attempts,
+            passages=settings.retrieval_k,
         )
         self.db: Database | None = None
         self.store: ProjectStore = MemoryProjectStore(self.curriculum)
         self.store_kind = "memory"
         self.runner: PipelineRunner | None = None
+        self.index: ChunkIndex = MemoryIndex()
+        self.retriever: HybridRetriever | None = None
+        self.ingester: Ingester | None = None
+        self._ingest_task: asyncio.Task | None = None
+        self._corpus: CorpusStatus | None = None
         self.started: datetime | None = None
+
+    # ---- retrieval wiring ----------------------------------------------------------
+
+    def embedder(self) -> Provider | None:
+        """The provider that embeds; None when it is not configured, which leaves lexical search."""
+        provider = self.providers.get(self.settings.embed_provider)
+        if provider is None:
+            logger.warning(
+                "embed provider %s is not available; retrieval is lexical only",
+                self.settings.embed_provider,
+            )
+        return provider
+
+    def reranker(self) -> Reranker:
+        match self.settings.reranker:
+            case "none":
+                return NoReranker()
+            case "cross-encoder":
+                return CrossEncoderReranker(self.settings.cross_encoder_model)
+            case _:
+                name = self.settings.rerank_provider or self.default_provider
+                return LLMReranker(
+                    self.providers.get(name, self.providers[self.default_provider]), self.ledger
+                )
+
+    def corpus_roots(self) -> list[Path]:
+        root = self.settings.lessons_root
+        always = [root / "docs" / "lessons", root / "docs" / "design.md"]
+        if root != ROOT:  # a test or custom root: the lessons live under it, the design doc here
+            always = [root / "docs" / "lessons", ROOT / "docs" / "design.md"]
+        return always + list(self.settings.corpus_dirs)
 
     # ---- lifecycle -----------------------------------------------------------------
 
@@ -105,6 +157,29 @@ class Assembler:
         self.runner = PipelineRunner(
             self.curriculum, self.store, self.tutor, checkpointer, self.publish
         )
+        if self.db is not None:
+            self.index = PostgresIndex(self.db)
+        embedder = self.embedder()
+        self.retriever = HybridRetriever(
+            self.index,
+            embedder,
+            self.reranker(),
+            self.ledger,
+            candidates=self.settings.retrieval_candidates,
+            rerank_candidates=self.settings.rerank_candidates,
+            publish=self.publish,
+        )
+        self.tutor.retriever = self.retriever
+        self.ingester = Ingester(
+            self.index,
+            embedder,
+            self.ledger,
+            roots=self.corpus_roots(),
+            dimensions=self.settings.embedding_dimensions,
+            publish=self.publish,
+        )
+        if self.settings.ingest_on_start:
+            self._ingest_task = asyncio.create_task(self._ingest_quietly())
         self.started = datetime.now(UTC)
         logger.info(
             "assembler %s started: %d stages, %s store",
@@ -114,6 +189,8 @@ class Assembler:
         )
 
     async def stop(self) -> None:
+        if self._ingest_task is not None and not self._ingest_task.done():
+            self._ingest_task.cancel()
         if self.db is not None:
             await self.db.close()
             self.db = None
@@ -144,8 +221,13 @@ class Assembler:
             stages=len(self.curriculum.stages),
             subscribers=self.bus.subscriber_count,
             store=self.store_kind,
+            corpus=self._corpus,
             started=self.started,
         )
+
+    async def corpus(self) -> CorpusStatus:
+        self._corpus = await self.index.stats()
+        return self._corpus
 
     def models(self) -> list[ModelInfo]:
         return [
@@ -193,6 +275,22 @@ class Assembler:
             payload={"passed": result.passed, "current_stage": project.current_stage},
         )
         return result
+
+    async def _ingest_quietly(self) -> None:
+        try:
+            await self.ingest()
+        except Exception as e:  # noqa: BLE001 — a failed start-up ingest is logged, not fatal
+            logger.error("start-up ingest failed: %s", e)
+
+    async def ingest(self) -> IngestReport:
+        assert self.ingester is not None, "start() first"
+        report = await self.ingester.run()
+        await self.corpus()
+        return report
+
+    async def search(self, query: str, k: int = 6) -> list[Hit]:
+        assert self.retriever is not None, "start() first"
+        return await self.retriever.search(query, k=k)
 
     async def ask(self, stage: Stage, question: str, provider: str | None) -> TutorAnswer:
         self.tutor.provider(provider)  # KeyError for an unknown provider, before any event

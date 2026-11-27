@@ -40,6 +40,18 @@ schema when Postgres is up. Schema changes are a new numbered file in `migration
 never edit an applied one. Graph nodes in `pipeline/graph.py` must be idempotent up to
 their `interrupt()` call and every loop must have a bound.
 
+## Retrieval
+
+The corpus (lessons, `docs/design.md`, `ASSEMBLER_CORPUS_DIRS`) goes through
+`retrieval/ingest.py` into a `ChunkIndex` (memory or Postgres), and every tutor call is
+grounded by `retrieval/search.py:HybridRetriever` (lexical and dense fused by rank, then
+a `Reranker`). The model cites passage numbers; `tutor.py` expands them. Tests use the
+fake provider's hashed embeddings (64 dimensions) with `reranker="none"`; the Postgres
+index test needs the throwaway schema's search_path to include `public`, where the
+pgvector extension lives. Changing the embedding model is a new migration (the vector
+column has a fixed dimension). `docs/claude-code.md` explains the two ways to pay for
+a frontier model; keep it in step with the providers.
+
 ## Adding a stage, task, or gate check
 
 Edit `curriculum/stages.yaml`. Stages are data, not code. A lesson lives at

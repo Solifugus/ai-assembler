@@ -108,7 +108,7 @@ providers.
                                  ├── db.py       connection pool, SQL migrations
                                  ├── tutor/      prompts, structured responses, grounding
                                  ├── models/     Provider protocol → Claude API | Ollama | vLLM
-                                 ├── retrieval/  chunking, embeddings, hybrid search, rerank
+                                 ├── retrieval/  chunking, ingest, index (memory | Postgres), search, rerank
                                  ├── cache/      Redis, semantic cache
                                  ├── mcp/        MCP server exposing tutor and gate tools
                                  └── evals/      judges, metrics, gate runner, CI entry point
@@ -146,12 +146,32 @@ providers.
   guessed, and a model with no known price is logged and costed at zero.
 - **tutor** owns prompts and the typed tutor response (`TutorAnswer`: answer,
   citations, next task, confidence). `ask` is a structured call; `explain` streams
-  plain text for one concept. Grounding is the whole lesson in the system prompt until
-  retrieval arrives; the tutor refuses to write a task's deliverable. It never talks to
-  a provider directly.
-- **retrieval** owns ingestion and search: layout-aware chunking of markdown by
-  heading, parent-child chunks (small for matching, parent for context), hybrid
-  BM25 plus pgvector search, then a reranking pass.
+  plain text for one concept; `coach` returns a `Hint` for a failed gate. All three
+  are grounded the same way: the retriever returns the passages that match the
+  question (or the concept, or the failing checks), the prompt numbers them, and the
+  model cites passage numbers, which the tutor expands into `Citation`s with source
+  and heading. A model cannot cite a passage it was not shown. When the corpus is
+  empty the tutor falls back to the whole lesson in the prompt. It refuses to write a
+  task's deliverable and never talks to a provider directly.
+- **retrieval** owns the corpus. **Ingestion** reads the lessons, the design document
+  and any configured notes directories, skips documents whose content digest has not
+  changed, chunks the rest and embeds the child chunks through a `Provider`. A
+  document whose embedding fails is still indexed and searched lexically; the failure
+  is logged and counted. **Chunking** is layout-aware first: a markdown document is
+  split at headings into sections, each with its heading path; fenced code and tables
+  stay whole. Each section is a **parent** chunk (split further only when it exceeds
+  the parent budget); within it, paragraphs are grouped into **child** chunks of a few
+  hundred words, cut at sentence boundaries. Children are what search matches;
+  parents are what the model reads. **Search** is two passes. The first pass runs a
+  lexical query and a vector query concurrently and merges them by reciprocal rank
+  fusion; the second pass reranks the merged candidates and returns the top k as
+  `Hit`s carrying the child, its parent, heading, source and the ranks that found it.
+  The `ChunkIndex` protocol has a memory implementation (BM25 over the children,
+  cosine in process) and a Postgres implementation (`tsvector` with `ts_rank_cd`,
+  pgvector with an HNSW cosine index), so the same retriever runs with or without the
+  database. The `Reranker` protocol has three implementations: none (fusion order),
+  an LLM pointwise scorer through `structured()`, and a cross-encoder behind the
+  optional `rerank` dependency group.
 - **cache** owns Redis: exact-match response cache, then semantic cache keyed on
   query embeddings with a similarity threshold.
 - **mcp** exposes stages, lessons, projects, gates, the pipeline run and the tutor as
@@ -173,8 +193,12 @@ Pydantic model in the owning package.
 | `Event` | api.events | `{type, stage, project, payload, time}`; published on an asyncio bus, delivered as SSE |
 | `Provider` | models | `complete(prompt, system) -> Completion`, `stream(prompt, system) -> AsyncIterator[str \| Usage]`, `structured(prompt, schema: type[T]) -> Structured[T]`, `embed(texts) -> (vectors, Usage)`, `count_tokens(prompt) -> int`; every result carries `Usage` |
 | `Usage`, `UsageLedger` | models | `{provider, model, purpose, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, latency_ms, cost_usd, time}`; the ledger records every one and reports totals by model |
-| `TutorAnswer` | tutor | `{answer, citations: [LessonPassage], next_task: Task \| None, confidence}` |
-| `Retriever` | retrieval | `search(query, k) -> list[Hit]` where a hit carries chunk, parent, score and source |
+| `TutorAnswer` | tutor | `{answer, citations: [Citation], next_task: Task \| None, confidence}`; a citation is `{ref, source, heading, text}` expanded from the passage numbers the model returned |
+| `Retriever` | retrieval | `search(query, k) -> list[Hit]`; a hit is `{chunk_id, text, parent, heading, source, score, lexical_rank, dense_rank}` |
+| `ChunkIndex` | retrieval.index | `replace_document(document, chunks)`, `delete_document(id)`, `documents()`, `lexical(query, k)`, `dense(vector, k)`, `chunks(ids)`, `stats()`; memory and Postgres implementations |
+| `Reranker` | retrieval.rerank | `rerank(query, candidates, k) -> list[(candidate index, score)]`; none, LLM and cross-encoder implementations |
+| `Document`, `Chunk` | retrieval.chunking | a document is `{id, path, title, digest}`; a chunk is `{id, document_id, parent_id, heading, position, text}` and is a parent when `parent_id` is null |
+| `IngestReport`, `CorpusStatus` | retrieval.ingest | what one ingestion did (`documents`, `unchanged`, `removed`, `chunks`, `embedded`, `errors`) and what the index holds |
 | `Cache` | cache | `get(key) -> Response \| None`, `put(key, response, ttl)`, `semantic_get(embedding) -> Response \| None` |
 | `GateResult` | pipeline.gates | `{stage, checks: [{kind, passed, detail}], passed}` |
 | `ProjectStore` | pipeline.projects | `list()`, `get(id)`, `create(ProjectCreate)`, `record_gate(project, GateResult)`; async; memory and Postgres implementations |
@@ -187,11 +211,20 @@ Pydantic model in the owning package.
 and opens `GET /api/events`. From then on the page updates from events.
 
 **Ask the tutor.** `POST /api/tutor/ask` with `{stage, question, provider?}`. The
-tutor builds the system prompt from the stage and its lesson, asks the provider for a
-`TutorAnswer` through the structured retry, and returns it typed. `GET
+tutor asks the retriever for the passages that match the question, builds the system
+prompt from the stage, its tasks and the numbered passages, asks the provider for a
+draft (answer, passage numbers, next task, confidence) through the structured retry,
+expands the numbers into citations and returns the `TutorAnswer`. `GET
 /api/tutor/explain?stage&concept` streams a plain-text explanation of one concept as
-SSE tokens. Every call lands in the ledger (`GET /api/usage`) and on the event stream
-as `model.usage`.
+SSE tokens, grounded the same way. Every call lands in the ledger (`GET /api/usage`)
+and on the event stream as `model.usage`.
+
+**Ingest and search.** `POST /api/corpus/ingest` walks the corpus, skips unchanged
+documents, chunks and embeds the rest and returns an `IngestReport`; the service also
+does this in the background at start. `GET /api/corpus` reports documents, chunks and
+how many are embedded. `GET /api/search?q=` runs the two-pass search and returns the
+hits with the ranks each pass gave them, which is how a chunking or reranking change
+is inspected before it is trusted. All three are MCP tools as well.
 
 **Run a gate.** `POST /api/projects/{id}/gate`. The gate runner executes each check
 against the target repository, publishing one event per check, and stores the result.
@@ -218,6 +251,7 @@ operations are MCP tools.
 | Workflow | LangGraph, checkpointed in Postgres | Checkpointed, inspectable graphs rather than hand-rolled loops, so a multi-step run can pause, resume after a restart and be replayed. A dynamic `interrupt()` marks the pause, which teaches the rule that comes with it: the code before an interrupt runs again on resume, so it must be idempotent. |
 | Agent surface | MCP, official Python SDK (`MCPServer`), stdio and streamable HTTP | The open protocol agents and IDEs speak; the same tools serve the PWA and any agent. Stdio for a local editor, HTTP for anything remote. |
 | Database | PostgreSQL 17 with pgvector; schema as numbered SQL migrations applied by the service | One store for relational state, full-text search and vectors. A separate vector database would be a second system to run, back up and reason about. Plain SQL rather than an ORM and Alembic because the schema is a handful of tables and the full-text and vector SQL of stage 3 reads better as SQL than through a query builder; the migration runner is forty lines and transactional, which Postgres DDL allows. |
+| Retrieval | Postgres full-text (`tsvector`, `ts_rank_cd`) and pgvector (HNSW, cosine) fused by reciprocal rank; `rank-bm25` for the in-memory index; embeddings from Ollama (`nomic-embed-text`, 768 dimensions); reranking by an LLM through `structured()` or by a `sentence-transformers` cross-encoder | Two signals beat one: lexical search finds the exact identifier, vector search finds the paraphrase, and fusion by rank needs no score calibration between them. Postgres gives both in one query engine with one backup, where a dedicated vector store would be a second system. The Claude API has no embeddings endpoint, so embeddings come from the local runtime, which also keeps ingestion free. The LLM reranker is the default because it needs nothing beyond the providers already running; the cross-encoder is the production answer and costs a torch install, so it is an optional group. |
 | Cache | Redis | The standard for exact and semantic caching with TTLs; also the shared store for rate limits and circuit-breaker state. |
 | Models | Claude API through the `anthropic` SDK (default `claude-opus-5-5`, server-side fallbacks on); Ollama over HTTP (default `llama3.2:3b`); vLLM later | One frontier provider and one local runtime behind one protocol. The local path teaches quantization and serving; the remote path teaches cost and context budgets. The local default is a non-thinking model that fits the 4 GB GPU whole, because a thinking model with thinking off still leaks reasoning into streamed text and a model that spills out of VRAM runs several times slower. |
 | Evaluation | DeepEval and Ragas | Established frameworks with the three layers built in; a hand-written judge would reinvent their metrics without their calibration tooling. |
@@ -244,7 +278,19 @@ teaches them begins, so the base install stays small and each addition is delibe
   start. If Postgres is unreachable it logs the error and runs on the memory store with
   an in-memory checkpointer, and `/health` reports `store: memory`. A tutor without
   persistence is still useful; a service that refuses to start teaches nothing.
-  `ASSEMBLER_STORE=memory` chooses that mode deliberately, which tests do.
+  `ASSEMBLER_STORE=memory` chooses that mode deliberately, which tests do. The chunk
+  index follows the store: Postgres when it is up, memory otherwise, and the memory
+  index is rebuilt by the ingestion that runs at start.
+- **Corpus.** The lessons and the design document are always ingested;
+  `ASSEMBLER_CORPUS_DIRS` adds directories of the user's own notes (markdown and text).
+  Ingestion is incremental by content digest and runs at start and on request.
+- **Two ways to pay for a frontier model.** The `claude` provider bills Anthropic API
+  credits per token, which the operator funds separately from any Claude subscription.
+  A Claude Code subscription (the Max plan in this installation) covers Claude Code
+  itself, so the cheaper way to put a frontier model on the assembler is to run Claude
+  Code as the agent, connected to the assembler over MCP (`docs/claude-code.md`), while
+  the tutor and the embeddings run on Ollama. Both paths are supported; `/api/usage`
+  shows what the API path costs.
 - **Safeguards** (from iteration 4): every outbound call has a timeout; providers sit
   behind a circuit breaker; every loop has a hard iteration limit; every tool is
   idempotent or carries an idempotency key.
@@ -261,7 +307,7 @@ tests for regression, and is the lesson for one stage.
 | 0 | Runnable skeleton | Repo layout, stages from YAML, API with health, stages and SSE, PWA listing stages and the first lesson, compose for Postgres and Redis, tests, CI | 1 Foundation (draft) |
 | 1 | Model consumption | `Provider` protocol with Claude and Ollama, usage ledger with cost, structured outputs with validation retry, the tutor answering with a typed response and streaming concept explanations, provider and usage views in the PWA | 2 |
 | 2 | Orchestration | Projects and gate results in Postgres behind a store protocol, SQL migrations, the pipeline as a LangGraph graph with Postgres checkpoints that pauses at each opened stage, a coach hint on a failed gate, MCP server over stdio and HTTP, run view in the PWA | 3 (first half) |
-| 3 | Retrieval | Lesson and notes ingestion with layout-aware and parent-child chunking, hybrid search with reranking, tutor grounded with citations | 3 (second half) |
+| 3 | Retrieval | Corpus ingestion with layout-aware and parent-child chunking, a chunk index in memory and in Postgres (full-text and pgvector), two-pass hybrid search with reciprocal rank fusion and a reranker, the tutor grounded on retrieved passages with expanded citations, corpus and search views in the PWA and as MCP tools | 3 (second half) |
 | 4 | Production | Image, compose, kind manifests, Redis exact and semantic cache, timeouts, circuit breaker, iteration limits, idempotent tools | 4 |
 | 5 | Operations | Golden dataset, three evaluation layers, judge calibration, CI gate, traces, model router, cost and latency view | 5 |
 | 6 | Pilot | The assembler guides the lending document compliance service (§9) through all five stages; engineering write-up | all |
@@ -303,10 +349,18 @@ re-deriving them.
 | 2026-11-27 | Pilot scope is adverse action notices and consumer credit disclosures first | Smallest slice with a public corpus; other document types later |
 | 2026-11-27 | Default Claude model is `claude-opus-5-5` at `medium` effort, with server-side fallbacks enabled; default local model is `llama3.2:3b` | The current Opus is the reference-quality model and the SDK's recommended default; fallbacks keep a safety refusal from becoming an outage. The local default is non-thinking and fits the GPU; `qwen3:4b` leaked reasoning into streams and spilled out of VRAM |
 | 2026-11-27 | Token counts come from the provider (`count_tokens` on the Claude API); Ollama counts are a labelled estimate | Another vendor's tokenizer (`tiktoken`) miscounts Claude tokens and looks right while doing so |
-| 2026-11-27 | The tutor grounds on the whole lesson in the system prompt until iteration 3 | A lesson is a few thousand tokens and fits; retrieval is the stage 3 lesson, not a prerequisite for stage 2 |
+| 2026-11-27 | The tutor grounded on the whole lesson in the system prompt through iteration 2; from iteration 3 it grounds on retrieved passages and falls back to the whole lesson only when the corpus is empty | A lesson is a few thousand tokens and fits one stage's questions; retrieval lets the tutor draw on every lesson, the design document and the user's notes without paying for all of them on every call |
 | 2026-11-27 | Schema as numbered SQL files under `migrations/`, applied by the service in transactions and recorded in `schema_migrations` | A handful of tables, and stage 3's full-text and vector SQL is clearer as SQL; SQLAlchemy with Alembic was the alternative and would add a query layer the curriculum does not teach |
 | 2026-11-27 | The pipeline graph has one thread per project, nodes `gate`, `coach`, `advance`, and pauses with a dynamic `interrupt()` after each stage opens | A pause at every opened stage is the natural rhythm of the work (do the tasks, then continue), and resuming from a Postgres checkpoint across a restart is the lesson; running all gates in one pass was the alternative and would only report the first failure |
 | 2026-11-27 | The project tables are the record and the checkpoint is the run | The store answers "where is this project"; the checkpoint answers "where was this run"; keeping both in the graph state would make the graph the database |
 | 2026-11-27 | Postgres unreachable at start falls back to the memory store with a logged error, reported in `/health` | The tutor and lessons work without persistence; failing to start was the alternative |
 | 2026-11-27 | The MCP server calls the service layer in-process and is served over stdio and mounted at `/mcp` | One truth per process; a server that called the HTTP API would double every contract. The 2.x SDK's `MCPServer` is the current name of what 1.x called `FastMCP` |
 | 2026-11-27 | The coach node tolerates provider failure: the gate result stands and the hint is empty | A failed gate is evidence the user needs even when the model is unavailable or unfunded |
+| 2026-11-27 | Chunking is layout-aware by markdown heading with parent (section) and child (paragraph group) chunks; children are matched, parents are read; fenced code and tables stay whole | Headings are the author's own statement of where a topic starts and ends. Fixed-size windows split code in half and cross topics; embedding-similarity "semantic" chunking is a refinement the learner can measure against this baseline, which is the stage task |
+| 2026-11-27 | Lexical search is Postgres full-text (`ts_rank_cd`, terms OR-ed) in the database and BM25 (`rank-bm25`) in memory, fused with the vector pass by reciprocal rank | Postgres full-text is already in the database and ranks well enough for a first pass; a true BM25 extension would be another install. Terms are OR-ed because the first pass is for recall and an AND of a whole question matches nothing. Reciprocal rank fusion needs no calibration between a text score and a cosine, which a weighted sum would |
+| 2026-11-27 | The fusion pool is twenty per signal; the reranker reads the top ten | A 3B local model scored ten passages soundly and returned a near-empty list for twenty; the pool's recall job is done once the lists are fused |
+| 2026-11-27 | Embeddings come from Ollama (`nomic-embed-text`, 768 dimensions), the dimension is fixed in the migration, and a document whose embedding fails is still indexed for lexical search | The Claude API has no embeddings endpoint; a different embedding model is a new migration because an index column has one dimension; lexical-only is a degraded answer, no answer is a failure |
+| 2026-11-27 | Vectors are passed to Postgres as text cast to `vector`; the `pgvector` Python adapter is not used | The adapter registers the `vector` type at connection time and so cannot be installed on a pool that opens before the migration that creates the extension; the cast costs nothing and keeps the pool generic |
+| 2026-11-27 | The default reranker is an LLM pointwise scorer through `structured()`; a cross-encoder is available behind the optional `rerank` group | The LLM scorer uses the providers already running and is testable with the fake provider; the cross-encoder is the stronger production tool but pulls torch, which does not belong in the base install |
+| 2026-11-27 | The model cites passage numbers, not headings or quotations; the tutor expands them into citations | A number is checkable: a reference outside the shown passages is dropped, where a copied heading could be invented and look right |
+| 2026-11-27 | The frontier model can be paid for two ways: Anthropic API credits through the `claude` provider, or a Claude Code subscription driving the assembler over MCP | The API path is metered per token and the subscription path is flat; documenting both lets the operator choose by budget rather than discover the difference on an invoice |

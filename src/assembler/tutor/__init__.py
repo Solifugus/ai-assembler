@@ -1,5 +1,5 @@
-"""The tutor: typed answers grounded in the lessons. See tutor.py."""
+"""The tutor: typed answers grounded in retrieved passages. See tutor.py."""
 
-from assembler.tutor.tutor import Hint, LessonPassage, Tutor, TutorAnswer, TutorQuestion
+from assembler.tutor.tutor import Citation, Hint, Passage, Tutor, TutorAnswer, TutorQuestion
 
-__all__ = ["Hint", "LessonPassage", "Tutor", "TutorAnswer", "TutorQuestion"]
+__all__ = ["Citation", "Hint", "Passage", "Tutor", "TutorAnswer", "TutorQuestion"]
