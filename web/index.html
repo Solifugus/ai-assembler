@@ -13,6 +13,7 @@
 	<header>
 		<h1>ai-assembler</h1>
 		<nav>
+			<span id="usage" class="meta" title="model calls · tokens · cost">0 calls</span>
 			<span id="status" class="status" title="event stream">●</span>
 			<span id="version"></span>
 		</nav>
@@ -39,7 +40,19 @@
 			<div id="detail-summary"></div>
 			<div id="detail-tasks"></div>
 			<div id="detail-gate"></div>
+			<div id="detail-concepts"></div>
 			<article id="lesson"></article>
+		</section>
+
+		<section id="tutor" class="panel wide">
+			<h2>Tutor</h2>
+			<form id="tutor-form">
+				<select name="provider" id="provider-select"></select>
+				<input name="question" placeholder="Ask about this stage…" required>
+				<button type="submit">Ask</button>
+			</form>
+			<div id="tutor-answer"></div>
+			<div id="tutor-explain"></div>
 		</section>
 
 		<section id="events" class="panel wide">

@@ -1,5 +1,6 @@
 """The FastAPI application."""
 
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -11,10 +12,14 @@ from sse_starlette.sse import EventSourceResponse
 
 from assembler import __version__, log
 from assembler.api.events import Event, EventBus
+from assembler.models import Provider, ProviderError, Usage, build_providers
+from assembler.models.ledger import UsageLedger, UsageReport
+from assembler.models.structured import StructuredFailure
 from assembler.pipeline.gates import CheckResult, GateResult, run_gate
 from assembler.pipeline.projects import Project, ProjectCreate, ProjectStore
 from assembler.pipeline.stages import Stage, load_curriculum, read_lesson
 from assembler.settings import Settings, get_settings
+from assembler.tutor import Tutor, TutorAnswer, TutorQuestion
 
 logger = log.get(__name__)
 
@@ -24,6 +29,12 @@ class Health(BaseModel):
     version: str = __version__
     stages: int
     subscribers: int
+
+
+class ModelInfo(BaseModel):
+    name: str
+    model: str
+    default: bool
 
 
 class StageSummary(BaseModel):
@@ -46,11 +57,32 @@ class StageSummary(BaseModel):
         )
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None, providers: dict[str, Provider] | None = None
+) -> FastAPI:
     settings = settings or get_settings()
     curriculum = load_curriculum(settings.curriculum)
     bus = EventBus()
     store = ProjectStore(curriculum)
+    providers = providers if providers is not None else build_providers(settings)
+
+    async def on_usage(usage: Usage) -> None:
+        await bus.publish(Event(type="model.usage", payload=usage.model_dump(mode="json")))
+
+    ledger = UsageLedger(on_usage)
+    default_provider = (
+        settings.default_provider
+        if settings.default_provider in providers
+        else next(iter(providers))
+    )
+    tutor = Tutor(
+        providers,
+        default_provider,
+        curriculum,
+        settings.lessons_root,
+        ledger,
+        max_attempts=settings.structured_max_attempts,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -63,6 +95,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.bus = bus
     app.state.store = store
     app.state.settings = settings
+    app.state.ledger = ledger
+    app.state.tutor = tutor
 
     def stage_or_404(stage_id: str) -> Stage:
         stage = curriculum.get(stage_id)
@@ -130,7 +164,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
 
         await bus.publish(Event(type="gate.started", project=project.id, stage=stage.id))
-        result = await run_gate(stage, project.root, publish)
+        result = await run_gate(stage, project.root, publish, package=project.package)
         store.record_gate(project, result)
         await bus.publish(
             Event(
@@ -141,6 +175,66 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         )
         return result
+
+    @app.get("/api/models", response_model=list[ModelInfo])
+    async def list_models() -> list[ModelInfo]:
+        return [
+            ModelInfo(name=name, model=p.model, default=(name == default_provider))
+            for name, p in providers.items()
+        ]
+
+    @app.get("/api/usage", response_model=UsageReport)
+    async def usage_report() -> UsageReport:
+        return ledger.report()
+
+    @app.post("/api/tutor/ask", response_model=TutorAnswer)
+    async def tutor_ask(q: TutorQuestion) -> TutorAnswer:
+        stage = stage_or_404(q.stage)
+        try:
+            tutor.provider(q.provider)
+        except KeyError as e:
+            raise HTTPException(400, str(e)) from None
+        await bus.publish(
+            Event(type="tutor.asked", stage=stage.id, payload={"question": q.question})
+        )
+        try:
+            answer = await tutor.ask(stage, q.question, q.provider)
+        except StructuredFailure as e:
+            logger.error("tutor answer failed: %s", e)
+            raise HTTPException(
+                502, f"the model did not produce a valid answer in {e.attempts} attempts"
+            ) from None
+        except ProviderError as e:
+            logger.error("tutor provider error: %s", e)
+            raise HTTPException(502, str(e)) from None
+        await bus.publish(
+            Event(type="tutor.answered", stage=stage.id, payload={"confidence": answer.confidence})
+        )
+        return answer
+
+    @app.get("/api/tutor/explain")
+    async def tutor_explain(
+        request: Request, stage: str, concept: str, provider: str | None = None
+    ):
+        """Streams an explanation of one concept as SSE `token` events, then `done`."""
+        found = stage_or_404(stage)
+        try:
+            tutor.provider(provider)
+        except KeyError as e:
+            raise HTTPException(400, str(e)) from None
+
+        async def stream():
+            try:
+                async for text in tutor.explain(found, concept, provider):
+                    if await request.is_disconnected():
+                        break
+                    yield {"event": "token", "data": json.dumps({"text": text})}
+                yield {"event": "done", "data": "{}"}
+            except ProviderError as e:
+                logger.error("explain failed: %s", e)
+                yield {"event": "error", "data": json.dumps({"message": str(e)})}
+
+        return EventSourceResponse(stream())
 
     @app.get("/api/events")
     async def events(request: Request, limit: int | None = None):

@@ -32,3 +32,12 @@ async def test_checks_are_published_in_order(tmp_path):
     )
     await run_gate(stage, tmp_path, publish)
     assert seen == ["`true` succeeds", "a exists"]
+
+
+async def test_project_placeholder_resolves_to_package(tmp_path):
+    (tmp_path / "src" / "demo_app").mkdir(parents=True)
+    (tmp_path / "src" / "demo_app" / "x.py").write_text("")
+    stage = make_stage(GateCheck(kind="path_exists", path="src/<project>/x.py"))
+    result = await run_gate(stage, tmp_path, package="demo_app")
+    assert result.passed
+    assert result.checks[0].description == "src/demo_app/x.py exists"

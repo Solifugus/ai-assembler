@@ -95,3 +95,21 @@ button:hover { background: var(--blue-light); }
 @media (max-width: 760px) {
 	main { grid-template-columns: 1fr; padding: 16px; }
 }
+
+.chip {
+	display: inline-block;
+	margin: 2px 4px 2px 0;
+	padding: 1px 8px;
+	border: 1px solid var(--grey);
+	cursor: pointer;
+	font-size: 13px;
+}
+.chip:hover, .chip.active { background: var(--blue-light); border-color: var(--yellow); }
+
+select { font: inherit; background: var(--blue-deep); color: var(--white); border: 1px solid var(--grey); padding: 4px; }
+
+#tutor-answer, #tutor-explain { margin-top: 10px; max-width: 90ch; }
+#tutor-answer .citation { border-left: 2px solid var(--yellow); padding-left: 8px; margin: 6px 0; color: var(--grey); font-size: 13px; }
+#tutor-answer .citation b { color: var(--white); }
+#tutor-explain { border-top: 1px dashed var(--grey); padding-top: 8px; white-space: pre-wrap; }
+.busy { color: var(--yellow); }

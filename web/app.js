@@ -5,6 +5,8 @@ const state = {
 	projects: [],
 	selectedStage: null,
 	selectedProject: null,
+	models: [],
+	explaining: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -100,6 +102,37 @@ function renderDetail() {
 	}
 }
 
+function renderConcepts() {
+	const box = $("detail-concepts");
+	box.innerHTML = "<h2>Concepts</h2>";
+	for (const concept of state.selectedStage.concepts) {
+		const chip = document.createElement("span");
+		chip.className = "chip";
+		chip.textContent = concept;
+		chip.title = "Ask the tutor to explain this concept";
+		chip.onclick = () => explain(concept, chip);
+		box.append(chip);
+	}
+}
+
+function renderModels() {
+	const select = $("provider-select");
+	select.innerHTML = "";
+	for (const m of state.models) {
+		const opt = document.createElement("option");
+		opt.value = m.name;
+		opt.textContent = `${m.name} · ${m.model}`;
+		opt.selected = m.default;
+		select.append(opt);
+	}
+}
+
+function renderUsage(report) {
+	const t = report.totals;
+	const tokens = t.input_tokens + t.output_tokens + t.cache_read_tokens + t.cache_write_tokens;
+	$("usage").textContent = `${t.calls} calls · ${tokens.toLocaleString()} tok · $${t.cost_usd.toFixed(4)}`;
+}
+
 function describeCheck(check) {
 	if (check.kind === "path_exists") return `${check.path} exists`;
 	if (check.kind === "command") return `\`${check.run}\` succeeds`;
@@ -146,6 +179,9 @@ async function selectStage(id) {
 	state.selectedStage = await api(`/api/stages/${id}`);
 	renderStages();
 	renderDetail();
+	renderConcepts();
+	$("tutor-answer").innerHTML = "";
+	$("tutor-explain").textContent = "";
 	try {
 		$("lesson").innerHTML = markdown(await api(`/api/stages/${id}/lesson`));
 	} catch (e) {
@@ -164,6 +200,69 @@ async function runGate() {
 	}
 	await refreshProjects();
 }
+
+async function refreshUsage() {
+	try { renderUsage(await api("/api/usage")); } catch (e) { /* header stays as it was */ }
+}
+
+function selectedProvider() {
+	return $("provider-select").value || undefined;
+}
+
+async function ask(question) {
+	const stage = state.selectedStage;
+	if (!stage) return;
+	const box = $("tutor-answer");
+	box.innerHTML = `<div class="busy">Asking ${selectedProvider()}…</div>`;
+	try {
+		const a = await api("/api/tutor/ask", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ stage: stage.id, question, provider: selectedProvider() }),
+		});
+		box.innerHTML = `<p>${markdown(a.answer).replace(/^<p>|<\/p>$/g, "")}</p>`;
+		for (const c of a.citations) {
+			const div = document.createElement("div");
+			div.className = "citation";
+			div.innerHTML = `<b>${c.heading}</b> — ${c.text}`;
+			box.append(div);
+		}
+		const meta = document.createElement("div");
+		meta.className = "meta";
+		meta.textContent = `confidence ${(a.confidence * 100).toFixed(0)}%` + (a.next_task ? ` · next task: ${a.next_task}` : "");
+		box.append(meta);
+	} catch (e) {
+		box.innerHTML = `<div class="meta">${e.message}</div>`;
+	}
+	refreshUsage();
+}
+
+function explain(concept, chip) {
+	const stage = state.selectedStage;
+	if (!stage || state.explaining) return;
+	state.explaining = concept;
+	document.querySelectorAll(".chip.active").forEach((c) => c.classList.remove("active"));
+	chip.classList.add("active");
+	const box = $("tutor-explain");
+	box.textContent = "";
+	const params = new URLSearchParams({ stage: stage.id, concept });
+	if (selectedProvider()) params.set("provider", selectedProvider());
+	const source = new EventSource(`/api/tutor/explain?${params}`);
+	const finish = () => { source.close(); state.explaining = null; chip.classList.remove("active"); refreshUsage(); };
+	source.addEventListener("token", (e) => { box.textContent += JSON.parse(e.data).text; });
+	source.addEventListener("done", finish);
+	source.addEventListener("error", (e) => {
+		if (e.data) box.textContent += `\n[${JSON.parse(e.data).message}]`;
+		finish();
+	});
+	source.onerror = finish;
+}
+
+$("tutor-form").onsubmit = (e) => {
+	e.preventDefault();
+	const form = new FormData(e.target);
+	ask(form.get("question"));
+};
 
 async function refreshProjects() {
 	state.projects = await api("/api/projects");
@@ -197,9 +296,15 @@ function listen() {
 	const source = new EventSource("/api/events");
 	source.onopen = () => $("status").classList.add("live");
 	source.onerror = () => $("status").classList.remove("live");
-	for (const type of ["hello", "project.created", "gate.started", "gate.check", "gate.finished"]) {
+	const types = ["hello", "project.created", "gate.started", "gate.check", "gate.finished", "tutor.asked", "tutor.answered", "model.usage"];
+	for (const type of types) {
 		source.addEventListener(type, (e) => {
 			const data = JSON.parse(e.data);
+			if (type === "model.usage") {
+				const u = data.payload;
+				logEvent(type, { payload: { model: `${u.provider}/${u.model}`, purpose: u.purpose, tokens: u.input_tokens + u.output_tokens, ms: Math.round(u.latency_ms), usd: u.cost_usd } });
+				return;
+			}
 			logEvent(type, data);
 			if (type === "gate.finished") refreshProjects();
 		});
@@ -212,7 +317,10 @@ function listen() {
 	const health = await api("/health");
 	$("version").textContent = `v${health.version}`;
 	state.stages = await api("/api/stages");
+	state.models = await api("/api/models");
+	renderModels();
 	renderStages();
+	refreshUsage();
 	await refreshProjects();
 	if (state.stages.length) await selectStage(state.stages[0].id);
 	listen();

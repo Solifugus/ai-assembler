@@ -51,6 +51,7 @@ def stages() -> None:
 def check(
     project: Path = typer.Argument(..., help="Root of the target project."),
     stage: str = typer.Option("1-foundation", help="Stage id whose gate to run."),
+    package: str = typer.Option("project", help="Python package name that `<project>` stands for."),
 ) -> None:
     """Run a stage's gate against a project and report each check."""
     log.configure()
@@ -58,7 +59,7 @@ def check(
     found = curriculum.get(stage)
     if found is None:
         raise typer.BadParameter(f"no stage {stage}")
-    result = asyncio.run(run_gate(found, project.resolve()))
+    result = asyncio.run(run_gate(found, project.resolve(), package=package))
     for c in result.checks:
         typer.echo(f"{'PASS' if c.passed else 'FAIL'}  {c.description}")
     typer.echo(f"gate {'passed' if result.passed else 'failed'}: {found.title}")

@@ -22,6 +22,14 @@ exists.
 - Documentation explains what the system is and why, as a comparison against the
   alternatives, never as a history of how it got there.
 
+## Model calls
+
+Every model call goes through a `Provider` (`src/assembler/models/`). Never import the
+Anthropic SDK or call Ollama outside that package. Structured output goes through
+`models.structured.structured()` so validation retry and usage recording are uniform.
+Tag every call with a `purpose`. Tests use `tests/fakes.py:FakeProvider`, never the
+network. Load the `claude-api` skill before touching `models/claude.py`.
+
 ## Adding a stage, task, or gate check
 
 Edit `curriculum/stages.yaml`. Stages are data, not code. A lesson lives at

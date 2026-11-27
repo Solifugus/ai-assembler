@@ -96,7 +96,7 @@ stages:
       - kind: path_exists
         path: src/<project>/models/structured.py
       - kind: command
-        run: uv run pytest -q tests/models
+        run: uv run pytest -q -k models
 
   - id: 3-orchestration-retrieval
     title: Orchestration and retrieval
@@ -142,7 +142,7 @@ stages:
       - kind: path_exists
         path: src/<project>/retrieval/search.py
       - kind: command
-        run: uv run pytest -q tests/retrieval
+        run: uv run pytest -q -k retrieval
 
   - id: 4-production-scale
     title: Production scale

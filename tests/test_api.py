@@ -31,8 +31,9 @@ def test_project_gate_flow(client, tmp_path):
     bad = client.post("/api/projects", json={"name": "x", "root": str(tmp_path / "missing")})
     assert bad.status_code == 400
 
-    project = client.post("/api/projects", json={"name": "demo", "root": str(tmp_path)}).json()
+    project = client.post("/api/projects", json={"name": "Demo App", "root": str(tmp_path)}).json()
     assert project["current_stage"] == "1-foundation"
+    assert project["package"] == "demo_app"
 
     result = client.post(f"/api/projects/{project['id']}/gate").json()
     assert result["stage"] == "1-foundation"

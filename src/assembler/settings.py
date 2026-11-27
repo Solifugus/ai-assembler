@@ -24,9 +24,16 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://assembler:assembler@localhost:5433/assembler"
     redis_url: str = "redis://localhost:6379/0"
 
-    # Model providers; used from iteration 1.
+    # Model providers. The Anthropic SDK resolves its own credentials (ANTHROPIC_API_KEY
+    # or an `ant auth login` profile); set anthropic_api_key only to override that.
+    default_provider: str = "claude"
     anthropic_api_key: str | None = None
+    claude_model: str = "claude-opus-5-5"
+    claude_effort: str = "medium"
     ollama_url: str = "http://localhost:11434"
+    ollama_model: str = "llama3.2:3b"
+    ollama_embed_model: str = "nomic-embed-text"
+    structured_max_attempts: int = 3
 
 
 def get_settings() -> Settings:

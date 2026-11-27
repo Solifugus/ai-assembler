@@ -127,12 +127,19 @@ providers.
   stage status live in Postgres (from iteration 2). The guided workflow is a LangGraph
   graph with checkpoints so a run can resume, be inspected, and be replayed.
 - **models** owns every model call. One `Provider` protocol (`complete`, `stream`,
-  `structured`, `embed`) with Claude and Ollama implementations; every call records
-  model, tokens in and out, latency and cost. Structured output uses the provider's
-  constrained decoding where it exists and validates with Pydantic in every case, with
-  a bounded retry that feeds validation errors back to the model.
-- **tutor** owns prompts and the typed tutor response. It never talks to a provider
-  directly; it asks `models` and `retrieval`.
+  `structured`, `embed`, `count_tokens`) with Claude and Ollama implementations; every
+  call returns a `Usage` (model, tokens in and out, cache tokens, latency, cost) that
+  the **usage ledger** records and publishes as an event. Structured output uses the
+  provider's constrained decoding (`output_format` on the Claude API, `format` on
+  Ollama) and validates with Pydantic in every case; `structured()` wraps one attempt
+  in a bounded retry that feeds the validation error back to the model and records the
+  usage of failed attempts too. Prices live in one table; cost is computed, never
+  guessed, and a model with no known price is logged and costed at zero.
+- **tutor** owns prompts and the typed tutor response (`TutorAnswer`: answer,
+  citations, next task, confidence). `ask` is a structured call; `explain` streams
+  plain text for one concept. Grounding is the whole lesson in the system prompt until
+  retrieval arrives; the tutor refuses to write a task's deliverable. It never talks to
+  a provider directly.
 - **retrieval** owns ingestion and search: layout-aware chunking of markdown by
   heading, parent-child chunks (small for matching, parent for context), hybrid
   BM25 plus pgvector search, then a reranking pass.
@@ -152,7 +159,8 @@ Pydantic model in the owning package.
 |---|---|---|
 | `Stage`, `Task`, `GateCheck` | pipeline | Pydantic models loaded from `curriculum/stages.yaml` |
 | `Event` | api.events | `{type, stage, project, payload, time}`; published on an asyncio bus, delivered as SSE |
-| `Provider` | models | `complete(prompt) -> Completion`, `stream(prompt) -> AsyncIterator[str]`, `structured(prompt, schema: type[T]) -> T`, `embed(texts) -> list[Vector]`; every result carries `Usage` |
+| `Provider` | models | `complete(prompt, system) -> Completion`, `stream(prompt, system) -> AsyncIterator[str \| Usage]`, `structured(prompt, schema: type[T]) -> Structured[T]`, `embed(texts) -> (vectors, Usage)`, `count_tokens(prompt) -> int`; every result carries `Usage` |
+| `Usage`, `UsageLedger` | models | `{provider, model, purpose, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, latency_ms, cost_usd, time}`; the ledger records every one and reports totals by model |
 | `TutorAnswer` | tutor | `{answer, citations: [LessonPassage], next_task: Task \| None, confidence}` |
 | `Retriever` | retrieval | `search(query, k) -> list[Hit]` where a hit carries chunk, parent, score and source |
 | `Cache` | cache | `get(key) -> Response \| None`, `put(key, response, ttl)`, `semantic_get(embedding) -> Response \| None` |
@@ -163,9 +171,12 @@ Pydantic model in the owning package.
 **Open the app.** The PWA loads, calls `GET /api/stages` and `GET /api/projects`,
 and opens `GET /api/events`. From then on the page updates from events.
 
-**Ask the tutor.** `POST /api/tutor/ask` with `{project, stage, question}`. The
-tutor retrieves grounding passages, asks the provider for a `TutorAnswer`, and the
-tokens stream to the browser as events while the final typed answer is returned.
+**Ask the tutor.** `POST /api/tutor/ask` with `{stage, question, provider?}`. The
+tutor builds the system prompt from the stage and its lesson, asks the provider for a
+`TutorAnswer` through the structured retry, and returns it typed. `GET
+/api/tutor/explain?stage&concept` streams a plain-text explanation of one concept as
+SSE tokens. Every call lands in the ledger (`GET /api/usage`) and on the event stream
+as `model.usage`.
 
 **Run a gate.** `POST /api/projects/{id}/gate`. The gate runner executes each check
 against the target repository, publishing one event per check, and stores the result.
@@ -183,7 +194,7 @@ A passing gate opens the next stage.
 | Agent surface | MCP, official Python SDK | The open protocol agents and IDEs speak; the same tools serve the PWA and any agent. |
 | Database | PostgreSQL 17 with pgvector | One store for relational state, full-text search and vectors. A separate vector database would be a second system to run, back up and reason about. |
 | Cache | Redis | The standard for exact and semantic caching with TTLs; also the shared store for rate limits and circuit-breaker state. |
-| Models | Claude API through the `anthropic` SDK; Ollama over HTTP; vLLM later | One frontier provider and one local runtime behind one protocol. The local path teaches quantization and serving; the remote path teaches cost and context budgets. |
+| Models | Claude API through the `anthropic` SDK (default `claude-opus-5-5`, server-side fallbacks on); Ollama over HTTP (default `llama3.2:3b`); vLLM later | One frontier provider and one local runtime behind one protocol. The local path teaches quantization and serving; the remote path teaches cost and context budgets. The local default is a non-thinking model that fits the 4 GB GPU whole, because a thinking model with thinking off still leaks reasoning into streamed text and a model that spills out of VRAM runs several times slower. |
 | Evaluation | DeepEval and Ragas | Established frameworks with the three layers built in; a hand-written judge would reinvent their metrics without their calibration tooling. |
 | Observability | Langfuse (self-hosted) with OpenTelemetry | Traces that break a request into retrieval, rerank, tokens and generation, which plain logs cannot. |
 | Containers | `Containerfile` and `compose.yaml` run by podman; kind for Kubernetes | podman is the runtime on the development machine; the files are docker-compatible. |
@@ -218,7 +229,7 @@ tests for regression, and is the lesson for one stage.
 | # | Name | Delivers | Lesson |
 |---|---|---|---|
 | 0 | Runnable skeleton | Repo layout, stages from YAML, API with health, stages and SSE, PWA listing stages and the first lesson, compose for Postgres and Redis, tests, CI | 1 Foundation (draft) |
-| 1 | Model consumption | `Provider` protocol with Claude and Ollama, usage and cost recording, structured outputs with validation retry, the tutor answering with a typed response | 2 |
+| 1 | Model consumption | `Provider` protocol with Claude and Ollama, usage ledger with cost, structured outputs with validation retry, the tutor answering with a typed response and streaming concept explanations, provider and usage views in the PWA | 2 |
 | 2 | Orchestration | Projects and stage state in Postgres, the pipeline as a LangGraph graph with checkpoints, gate runner, MCP server | 3 (first half) |
 | 3 | Retrieval | Lesson and notes ingestion with layout-aware and parent-child chunking, hybrid search with reranking, tutor grounded with citations | 3 (second half) |
 | 4 | Production | Image, compose, kind manifests, Redis exact and semantic cache, timeouts, circuit breaker, iteration limits, idempotent tools | 4 |
@@ -260,3 +271,6 @@ re-deriving them.
 | 2026-11-27 | Postgres and Redis run from `compose.yaml`, with environment variables able to point at the local cluster instead | Avoids installing pgvector into the system cluster |
 | 2026-11-27 | Langfuse self-hosted through compose | Zero cost; the cloud service is a configuration change |
 | 2026-11-27 | Pilot scope is adverse action notices and consumer credit disclosures first | Smallest slice with a public corpus; other document types later |
+| 2026-11-27 | Default Claude model is `claude-opus-5-5` at `medium` effort, with server-side fallbacks enabled; default local model is `llama3.2:3b` | The current Opus is the reference-quality model and the SDK's recommended default; fallbacks keep a safety refusal from becoming an outage. The local default is non-thinking and fits the GPU; `qwen3:4b` leaked reasoning into streams and spilled out of VRAM |
+| 2026-11-27 | Token counts come from the provider (`count_tokens` on the Claude API); Ollama counts are a labelled estimate | Another vendor's tokenizer (`tiktoken`) miscounts Claude tokens and looks right while doing so |
+| 2026-11-27 | The tutor grounds on the whole lesson in the system prompt until iteration 3 | A lesson is a few thousand tokens and fits; retrieval is the stage 3 lesson, not a prerequisite for stage 2 |

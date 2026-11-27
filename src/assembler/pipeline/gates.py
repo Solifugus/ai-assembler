@@ -38,7 +38,21 @@ class GateResult(BaseModel):
         return all(c.passed for c in self.checks)
 
 
-async def run_check(check: GateCheck, project_root: Path) -> CheckResult:
+def resolve(check: GateCheck, package: str) -> GateCheck:
+    """Fill the `<project>` placeholder in paths and commands with the project's package."""
+    return check.model_copy(
+        update={
+            name: value.replace("<project>", package)
+            for name in ("path", "run", "suite")
+            if (value := getattr(check, name)) is not None
+        }
+    )
+
+
+async def run_check(
+    check: GateCheck, project_root: Path, package: str = "<project>"
+) -> CheckResult:
+    check = resolve(check, package)
     description = check.describe()
     match check.kind:
         case "path_exists":
@@ -90,10 +104,12 @@ async def _run_command(check: GateCheck, project_root: Path, description: str) -
     )
 
 
-async def run_gate(stage: Stage, project_root: Path, publish: Publish | None = None) -> GateResult:
+async def run_gate(
+    stage: Stage, project_root: Path, publish: Publish | None = None, package: str = "<project>"
+) -> GateResult:
     results: list[CheckResult] = []
     for check in stage.gate:
-        result = await run_check(check, project_root)
+        result = await run_check(check, project_root, package)
         logger.info(
             "gate check %s: %s — %s",
             "passed" if result.passed else "failed",
