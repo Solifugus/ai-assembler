@@ -91,7 +91,13 @@ migrations and corpus, and declares a health check. The Kubernetes manifests are
 YAML with a kustomization: Deployment with readiness and liveness probes, Service,
 ConfigMap, Secret placeholders, Postgres StatefulSet, Redis Deployment. kind and kubectl
 are needed for the last line (`https://kind.sigs.k8s.io`); the manifests are validated by
-the tests without them.
+the tests without them. With rootless podman, set `KIND_EXPERIMENTAL_PROVIDER=podman`.
+
+Containers reach the host's Ollama through an alias (`host.containers.internal` under
+compose, `ollama-host` in Kubernetes, which `make deploy` points at the kind network's
+gateway). Ollama listens only on loopback by default, so the host must run it with
+`OLLAMA_HOST=0.0.0.0` (a systemd override on `ollama.service`), or the ConfigMap must
+point at a remote Ollama machine instead.
 
 ## Models
 

@@ -30,7 +30,9 @@ spec:
         app: assembler
     spec:
       hostAliases:
-        # kind's node reaches the host at the Docker/podman gateway; adjust for your runtime.
+        # Pods reach the host's Ollama at the kind network's gateway. `make deploy` patches
+        # this to the real gateway (podman's here is 10.89.1.1, docker's usually 172.17.0.1);
+        # Ollama on the host must listen on it (OLLAMA_HOST=0.0.0.0), not only on loopback.
         - ip: "172.17.0.1"
           hostnames: ["ollama-host"]
       securityContext:
