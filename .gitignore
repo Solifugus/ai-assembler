@@ -21,3 +21,6 @@ data/
 .idea/
 .vscode/
 *.swp
+
+# Evaluation runs are local evidence; the promoted baseline is committed
+evals/runs/

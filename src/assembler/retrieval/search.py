@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from assembler import log
 from assembler.models.ledger import UsageLedger
 from assembler.models.provider import NotSupportedError, Provider, ProviderError
+from assembler.observability import Telemetry
 from assembler.retrieval.index import ChunkIndex, Scored
 from assembler.retrieval.rerank import Reranker
 
@@ -69,6 +70,7 @@ class HybridRetriever:
         candidates: int = 20,
         rerank_candidates: int = 10,
         publish: Publish | None = None,
+        telemetry: Telemetry | None = None,
     ) -> None:
         self.index = index
         self.embedder = embedder
@@ -77,6 +79,7 @@ class HybridRetriever:
         self._candidates = candidates
         self._rerank = rerank_candidates
         self._publish = publish
+        self._telemetry = telemetry or Telemetry(store_size=1)
 
     async def embed_query(self, query: str) -> list[float] | None:
         """The query's embedding, or None when there is no embedder or it failed."""
@@ -94,27 +97,42 @@ class HybridRetriever:
         self, query: str, k: int = 6, *, vector: list[float] | None = None
     ) -> list[Hit]:
         """`vector` is the query's embedding when the caller already has it (the cache does)."""
-        n = max(self._candidates, k)
-        if vector is None:
-            vector, lexical = await asyncio.gather(
-                self.embed_query(query), self.index.lexical(query, n)
-            )
-        else:
-            lexical = await self.index.lexical(query, n)
-        dense = await self.index.dense(vector, n) if vector is not None else []
-        fused = fuse(lexical, dense)
-        # The reranker reads fewer than the fusion pool: a small model scores ten passages
-        # well and twenty badly, and the pool's job (recall) is done once they are fused.
-        top = sorted(fused.items(), key=lambda item: -item[1][0])[: max(self._rerank, k)]
-        if not top:
-            return []
-        children = await self.index.chunks([cid for cid, _ in top])
-        parents = await self.index.chunks(
-            sorted({c.parent_id for c in children.values() if c.parent_id})
-        )
-        ordered = [children[cid] for cid, _ in top if cid in children]
-        passages = [f"{c.heading}\n{c.text}" for c in ordered]
-        ranking = await self.reranker.rerank(query, passages, k)
+        with self._telemetry.span("retrieval.search", k=k, index=self.index.name) as span:
+            n = max(self._candidates, k)
+            with self._telemetry.span("retrieval.first_pass", candidates=n):
+                if vector is None:
+                    vector, lexical = await asyncio.gather(
+                        self.embed_query(query), self.index.lexical(query, n)
+                    )
+                else:
+                    lexical = await self.index.lexical(query, n)
+                dense = await self.index.dense(vector, n) if vector is not None else []
+            fused = fuse(lexical, dense)
+            span.set_attributes({"lexical": len(lexical), "dense": len(dense), "fused": len(fused)})
+            # The reranker reads fewer than the fusion pool: a small model scores ten
+            # passages well and twenty badly, and the pool's job (recall) is done once
+            # they are fused. One candidate per parent: the model reads parents, so two
+            # children of one section would be the same passage twice.
+            pool = sorted(fused.items(), key=lambda item: -item[1][0])
+            if not pool:
+                return []
+            children = await self.index.chunks([cid for cid, _ in pool])
+            ordered: list = []
+            seen_parents: set[str] = set()
+            for cid, _ in pool:
+                child = children.get(cid)
+                if child is None or (child.parent_id or cid) in seen_parents:
+                    continue
+                seen_parents.add(child.parent_id or cid)
+                ordered.append(child)
+                if len(ordered) >= max(self._rerank, k):
+                    break
+            parents = await self.index.chunks(sorted({c.parent_id for c in ordered if c.parent_id}))
+            passages = [f"{c.heading}\n{c.text}" for c in ordered]
+            with self._telemetry.span(
+                "retrieval.rerank", reranker=self.reranker.name, candidates=len(passages)
+            ):
+                ranking = await self.reranker.rerank(query, passages, k)
         hits = []
         for index, score in ranking:
             child = ordered[index]

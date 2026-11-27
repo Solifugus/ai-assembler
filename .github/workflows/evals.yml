@@ -1,0 +1,71 @@
+# The evaluation gate. Two jobs:
+#   model-free  always: the golden sets parse, and the retrieval layer runs over the
+#               lexical index (no embeddings, no generation model) against its threshold.
+#   full        only when the workflow has a model to call: the ANTHROPIC_API_KEY secret
+#               (the `claude` provider, billed per token) or an OLLAMA_URL repository
+#               variable pointing at a reachable Ollama. Without either it is skipped and
+#               says so; a gate that silently passes without calling a model is worse than
+#               none. See docs/design.md §7 and docs/operations.md.
+name: evals
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  model-free:
+    runs-on: ubuntu-latest
+    env:
+      ASSEMBLER_STORE: memory
+      ASSEMBLER_CACHE: "off"
+      ASSEMBLER_EMBED_PROVIDER: none          # lexical only: no Ollama on the runner
+      ASSEMBLER_RERANKER: none
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: uv run pytest -q tests/test_evals.py -k golden_set   # the committed golden sets are valid
+      - run: uv run assembler evals run --layers retrieval
+      - run: uv run assembler evals gate                           # retrieval.hit_rate; model metrics report as skipped
+
+  full:
+    runs-on: ubuntu-latest
+    needs: model-free
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OLLAMA_URL: ${{ vars.OLLAMA_URL }}
+      ASSEMBLER_STORE: memory
+      ASSEMBLER_CACHE: "off"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decide whether a model is reachable
+        id: model
+        run: |
+          if [ -n "$ANTHROPIC_API_KEY" ]; then
+            echo "provider=claude" >> "$GITHUB_OUTPUT"
+          elif [ -n "$OLLAMA_URL" ]; then
+            echo "provider=ollama" >> "$GITHUB_OUTPUT"
+            echo "ASSEMBLER_OLLAMA_URL=$OLLAMA_URL" >> "$GITHUB_ENV"
+          else
+            echo "provider=" >> "$GITHUB_OUTPUT"
+            echo "::notice::No ANTHROPIC_API_KEY secret and no OLLAMA_URL variable: the model layers were skipped, not passed."
+          fi
+      - uses: astral-sh/setup-uv@v5
+        if: steps.model.outputs.provider != ''
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+        if: steps.model.outputs.provider != ''
+      - name: Run the suite and the gate
+        if: steps.model.outputs.provider != ''
+        run: uv run assembler evals run --provider ${{ steps.model.outputs.provider }} --gate
+      - name: Keep the run
+        if: steps.model.outputs.provider != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-run
+          path: evals/runs/

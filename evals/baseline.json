@@ -1,0 +1,611 @@
+{
+  "id": "20261127T163636Z",
+  "started": "2026-11-27T16:36:36.866537Z",
+  "provider": "ollama",
+  "model": "llama3.2:3b",
+  "judge": "ollama",
+  "layers": [
+    "deterministic",
+    "semantic",
+    "judge",
+    "retrieval"
+  ],
+  "items": [
+    {
+      "id": "sse-vs-websockets",
+      "stage": "1-foundation",
+      "question": "When should I use server-sent events instead of WebSockets?",
+      "answer": "Use SSE when the client must not stream too, such as a chat where the user can interrupt the model mid-answer. Use WebSockets only when the client must stream too.",
+      "citations": [],
+      "next_task": null,
+      "confidence": 0.8,
+      "passages": [
+        "Model output arrives token by token, and gates and ingestion take seconds. Users\nshould see progress, which means the server pushes.\n\n**Server-sent events** are plain HTTP: a long-lived response with `text/event-stream`\ncontent, one `data:` line per event. The browser's `EventSource` reconnects by itself\nand passes the last event id. Proxies and load balancers understand it because it is\njust HTTP. Use SSE for everything the server tells the client.\n\n**WebSockets** are bidirectional. They cost a protocol upgrade, their own keepalive,\nand more proxy configuration. Use them only when the client must stream too, such as\na chat where the user can interrupt the model mid-answer.\n\nThe assembler's own event stream is one SSE endpoint fed by an in-process bus. Open\n`/api/events` with `curl -N` and watch it while you use the app.",
+        "A frontier model can decline a request on safety grounds. It arrives as a normal\nresponse with a `refusal` stop reason, not an exception, so check the stop reason\nbefore reading content. On the Claude API the provider enables server-side fallbacks,\nwhich re-run a declined request on a fallback model in the same call; the assembler\nraises `RefusedError` when the whole chain declines.\n\nCatch specific errors in order: a rate limit (retry after the header says), a server\nerror (retry with backoff, which the SDK already does), a bad request (do not retry;\nfix the request), a connection error. One broad `except` loses the distinction between\nwhat to retry and what to fix.",
+        "When a question takes nine seconds, the log line says \"answered in 9 s\" and nothing\nelse. A **trace** says that retrieval took 0.4 s, the reranker 3.1 s and generation 5.2\ns, that the cache was checked twice and missed, and that the model read 2,100 tokens and\nwrote 180. Logs are events; traces are events with a parent, a duration and a shared\nrequest id, which is what turns \"slow\" into \"slow where\".\n\nThe assembler uses **OpenTelemetry**, the vendor-neutral standard, so the instrumentation\nis written once and the destination is configuration. One `Telemetry` object owns the\ntracer. The service opens a **root span** per operation (`tutor.ask`, `tutor.explain`,\n`corpus.ingest`, `evals.run`); the retriever opens children for the first pass and the\nreranker; the cache lookups are spans; and `ResilientProvider` wraps every model call in\na `model.*` span that carries the model, the purpose, the token counts and the cost as\nattributes under the GenAI semantic conventions. Nothing in the tutor or the raw\nproviders knows about tracing: the wrapping layers already see every call, so\ninstrumenting them once covers both providers and every future one.\n\nFinished spans go two places. An **in-process store** keeps the last two hundred traces,\nand `GET /api/traces` returns them as trees; the app shows the last question's trace\nunder the answer, bars proportional to time, which is how \"why did that take nine\nseconds\" gets answered with nothing else running. With `ASSEMBLER_OTLP_ENDPOINT` set,",
+        "- **api** owns HTTP. Routes are thin: validate with Pydantic, call a pipeline or tutor\n  function, return a model. The event stream is one SSE endpoint that every component\n  publishes to through an in-process event bus, so the browser sees gate progress,\n  tutor tokens and ingestion progress on one connection. WebSockets are used only\n  where the browser must send a stream (tutor chat); SSE covers everything else because\n  it survives proxies and reconnects for free. - **pipeline** owns the state machine. Stages come from YAML. Projects, their current\n  stage and every gate result live in Postgres behind a `ProjectStore` protocol, with a\n  memory implementation for tests and for running without a database. The guided\n  workflow is a LangGraph graph with three nodes, `gate`, `coach` and `advance`, one\n  thread per project, checkpointed in Postgres: a run pauses when a stage opens,\n  survives a restart, and resumes from its checkpoint. The project tables are the\n  record; the checkpoint is the run. - **db** owns the connection pool and the schema. The schema is plain SQL under\n  `migrations/`, applied in order, each file in one transaction, and recorded in\n  `schema_migrations`. The LangGraph checkpointer creates its own tables beside them\n  from the same pool. - **models** owns every model call. One `Provider` protocol (`complete`, `stream`,\n  `structured`, `embed`, `count_tokens`) with Claude and Ollama implementations; every\n  call returns a `Usage` (model, tokens in and ou",
+        "An AI service spends most of its time waiting: on a model provider, on a database, on\nan embedding call. Asynchronous code lets one process hold many of those waits at once\nwithout threads. The rules that matter:\n\n- `async def` functions are coroutines; they run only when awaited or scheduled.\n- Never block the event loop. A synchronous HTTP call or `time.sleep` inside a\n  coroutine stops every other request. Use async clients (`httpx.AsyncClient`) or run\n  blocking work in a thread with `asyncio.to_thread`.\n- Structure concurrency: `asyncio.TaskGroup` runs related tasks and cancels the rest\n  when one fails. Prefer it to bare `create_task`, whose failures are easy to lose.\n- Put a timeout on every await that leaves the process. `asyncio.timeout(seconds)` is\n  the simplest form.\n\nCompare: threads give the same concurrency with harder reasoning about shared state;\nsynchronous code with many worker processes is simpler but wastes memory on waits. For\nI/O-bound services, async is the field's default and what the AI libraries assume.",
+        "**Open the app.** The PWA loads, calls `GET /api/stages` and `GET /api/projects`,\nand opens `GET /api/events`. From then on the page updates from events.\n\n**Ask the tutor.** `POST /api/tutor/ask` with `{stage, question, provider?}`. The\ntutor asks the retriever for the passages that match the question, builds the system\nprompt from the stage, its tasks and the numbered passages, asks the provider for a\ndraft (answer, passage numbers, next task, confidence) through the structured retry,\nexpands the numbers into citations and returns the `TutorAnswer`. `GET\n/api/tutor/explain?stage&concept` streams a plain-text explanation of one concept as\nSSE tokens, grounded the same way. Every call lands in the ledger (`GET /api/usage`)\nand on the event stream as `model.usage`.\n\n**A cached answer.** Before the tutor is asked, the service hashes provider, model,\nstage and question into an exact key and looks it up; on a miss it embeds the question\nonce, asks the semantic cache for the nearest cached question in the same scope, and\naccepts it above the threshold. Either hit returns the stored `TutorAnswer` marked\n`cached` and publishes `cache.hit`, with no model call. On a miss the embedding goes on\nto the retriever's dense pass, the model answers, and both caches are written with a\nTTL. Explanations are cached exactly and replayed as a stream.\n\n**A provider fails.** Each call passes through `ResilientProvider`: a timeout bounds\nit, a transport or HTTP error becomes `UpstreamError`, and the p"
+      ],
+      "latency_ms": 13793.6,
+      "scores": [
+        {
+          "layer": "deterministic",
+          "name": "mentions",
+          "score": 0.0,
+          "passed": false,
+          "detail": "missing: proxies | proxy | plain HTTP, reconnect"
+        },
+        {
+          "layer": "deterministic",
+          "name": "cites_source",
+          "score": 0.0,
+          "passed": false,
+          "detail": "cited nothing; expected 1-foundation/lesson.md"
+        },
+        {
+          "layer": "deterministic",
+          "name": "next_task",
+          "score": 0.0,
+          "passed": false,
+          "detail": "got None, expected 'streaming-endpoint'"
+        },
+        {
+          "layer": "semantic",
+          "name": "similarity",
+          "score": 0.773180341879987,
+          "passed": true,
+          "detail": "cosine 0.773 between the answer and the reference"
+        }
+      ],
+      "verdict": {
+        "faithfulness": 2,
+        "correctness": 0,
+        "reason": "The reference answer states to use SSE for everything the server pushes, while the tutor's answer incorrectly suggests using SSE when the client does not need to stream too."
+      },
+      "error": null
+    },
+    {
+      "id": "tiktoken-for-claude",
+      "stage": "2-model-consumption",
+      "question": "Should I use tiktoken to count tokens before sending a prompt to Claude?",
+      "answer": "No",
+      "citations": [],
+      "next_task": null,
+      "confidence": 0.8,
+      "passages": [
+        "Models read and write tokens, not characters; a token is roughly four characters of\nEnglish and fewer of code or other languages. Price is quoted per million tokens, with\ninput and output priced differently (output is five times input on current Claude\nmodels) and cached input priced far below fresh input. Cost per call is therefore\n\ninput_tokens × input_price + output_tokens × output_price (+ cache terms), ÷ 1,000,000\n\nand the pricing table in `models/pricing.py` is what makes that visible. Keep it\ncurrent; a stale price is a silent misreport.\n\nCount before you send. The Claude API has a `count_tokens` endpoint for exact counts\non the model you will use. Do not reach for `tiktoken` or another vendor's tokenizer:\ntokenizers differ, and a wrong count is worse than no count because it looks right.\nOllama has no tokenizer endpoint, so the provider estimates and says so in its name\nand docstring. Know which of your numbers are measured and which are estimates.\n\nThe context window is the budget for everything in one call: system prompt, history,\nretrieved passages, the question, and the answer. Current frontier models offer a\nmillion tokens, which removes the hard ceiling but not the cost: you pay for every\ntoken you send. Local models are smaller, and a 3B-parameter model on a 4 GB GPU has a\nfew thousand tokens of comfortable room.",
+        "Every model call in a system goes through one protocol: `complete`, `stream`,\n`structured`, `embed`, `count_tokens`. Two implementations sit behind it, the Claude\nAPI through the official SDK and Ollama over HTTP. The tutor, the evaluations and later\nthe router are written against the protocol and never import a vendor SDK.\n\nCompare the alternative, where each feature calls the SDK it was written with. A model\nswap then touches every feature, cost cannot be totalled, and a test needs the network.\nWith a protocol, a swap is configuration, the ledger sees every call, and tests use a\nfake provider that returns scripted answers in a millisecond.\n\nEvery result carries `Usage`: provider, model, tokens in and out, cache tokens,\nlatency, cost. A call that cannot report its usage is a call you cannot govern.",
+        "Decisions are recorded here with their rationale so they can be revisited without\nre-deriving them.\n\n| Date | Decision | Rationale and alternative |\n|---|---|---|\n| 2026-11-27 | Pilot is lending document compliance | Public corpus, existing domain research; lease compliance and surplus-funds research were the alternatives |\n| 2026-11-27 | Web PWA with FastAPI and SSE; thin CLI | Matches the PWA convention and the field's FastAPI expectation; a CLI-first start was the alternative |\n| 2026-11-27 | Claude API plus Ollama; vLLM deferred past the pilot | One frontier, one local; adding OpenAI from the start was deferred. Local serving at scale is covered first by a second Ollama machine (an 8 GB GPU) rather than vLLM, because the lesson about quantization and VRAM is the same and the setup is one environment variable |\n| 2026-11-27 | Lessons, tutor, tasks and gates; the user writes the key code | Retention over speed; a generate-and-explain mode was the alternative |\n| 2026-11-27 | Python formatted with 4 spaces by ruff; tabs in JS, HTML, CSS | Python should look like the Python other engineers read; the tab convention holds elsewhere |\n| 2026-11-27 | Postgres and Redis run from `compose.yaml`, with environment variables able to point at the local cluster instead | Avoids installing pgvector into the system cluster |\n| 2026-11-27 | Traces are OpenTelemetry, kept in process and shown at `/api/traces`; export is OTLP to Jaeger (compose profile) or Langfuse (its own stack, not vendor",
+        "Model output arrives token by token, and gates and ingestion take seconds. Users\nshould see progress, which means the server pushes.\n\n**Server-sent events** are plain HTTP: a long-lived response with `text/event-stream`\ncontent, one `data:` line per event. The browser's `EventSource` reconnects by itself\nand passes the last event id. Proxies and load balancers understand it because it is\njust HTTP. Use SSE for everything the server tells the client.\n\n**WebSockets** are bidirectional. They cost a protocol upgrade, their own keepalive,\nand more proxy configuration. Use them only when the client must stream too, such as\na chat where the user can interrupt the model mid-answer.\n\nThe assembler's own event stream is one SSE endpoint fed by an in-process bus. Open\n`/api/events` with `curl -N` and watch it while you use the app.",
+        "Generation picks each token from a probability distribution. Temperature scales that\ndistribution (lower is more deterministic, higher is more varied) and top-p truncates\nit to the smallest set of tokens whose probabilities sum to p. For extraction,\nclassification and anything structured, you want determinism: temperature 0 on Ollama,\nand on the Claude API the current models remove the sampling parameters entirely and\nlet adaptive thinking and an `effort` level govern the trade-off instead. For creative\nor exploratory text, raise temperature. Never tune both temperature and top-p at once;\nyou will not know which did what.",
+        "| 2026-11-27 | Caching lives in the service layer, not in the tutor or the providers | The cache key is the service's business (provider, model, stage, question); the tutor stays about prompts and the providers about calls. Caching inside a provider would also cache the reranker and the coach, whose inputs change between calls |\n| 2026-11-27 | The semantic cache is a Redis 8 vector set per scope with a cosine threshold of 0.95, the value expiring by TTL and its vector removed lazily on the next hit | Vector sets are native and need no module or second store; 0.95 is a starting point the stage task asks the learner to measure, since a threshold chosen without data is a guess |\n| 2026-11-27 | The circuit breaker is per provider and per process; transport, HTTP and timeout failures trip it, model behaviour does not | A refusal or an invalid structured answer is the model working; counting it would open the breaker on a hard question. Shared breaker state in Redis was the alternative and would make the cache a dependency of the defence |\n| 2026-11-27 | Creating a project for a root that already has one returns that project | Idempotency for the one creating tool; an MCP client that retries must not make duplicates |\n| 2026-11-27 | Kubernetes manifests are plain YAML under `deploy/k8s/` with a kustomization, run on kind | The manifests are the lesson; Helm would hide them behind templates for a single-instance app |\n| 2026-11-27 | The project root is the source checkout when the p"
+      ],
+      "latency_ms": 11484.0,
+      "scores": [
+        {
+          "layer": "deterministic",
+          "name": "mentions",
+          "score": 0.0,
+          "passed": false,
+          "detail": "missing: count_tokens | counting endpoint | the API | provider, wrong | differ | miscount | not the same"
+        },
+        {
+          "layer": "deterministic",
+          "name": "cites_source",
+          "score": 0.0,
+          "passed": false,
+          "detail": "cited nothing; expected 2-model-consumption/lesson.md"
+        },
+        {
+          "layer": "semantic",
+          "name": "similarity",
+          "score": 0.43646098224631835,
+          "passed": false,
+          "detail": "cosine 0.436 between the answer and the reference"
+        }
+      ],
+      "verdict": {
+        "faithfulness": 3,
+        "correctness": 1,
+        "reason": "The reference answer states that the Claude API has a count_tokens endpoint for exact counts on the model you will use, which contradicts the passage 'Count before you send. The Claude API has a `count_tokens` endpoint for exact counts on the model you will use.' does not support using tiktoken to count tokens"
+      },
+      "error": null
+    },
+    {
+      "id": "structured-retry",
+      "stage": "2-model-consumption",
+      "question": "What should happen when the model's structured output fails validation?",
+      "answer": "The structured output failure should trigger a retry mechanism.",
+      "citations": [],
+      "next_task": null,
+      "confidence": 0.8,
+      "passages": [
+        "The most consequential habit in this stage: never parse model prose with regular\nexpressions. Declare the shape you want as a Pydantic model and make the model fill it.\n\n- On the Claude API, `messages.parse(..., output_format=Schema)` uses constrained\n  decoding and returns a validated instance on `parsed_output`.\n- On Ollama, pass `format=Schema.model_json_schema()` and validate the text with\n  `Schema.model_validate_json`.\n\nThen wrap one attempt in a bounded retry (`models/structured.py`): on validation\nfailure, send the error text and the previous answer back and ask again, at most two\nor three times, recording usage for every attempt because failed attempts cost money\ntoo. In the assembler the tutor's answer is such a schema (`TutorAnswer`: answer,\ncitations, next task, confidence), which is what lets the interface render citations\nas citations rather than hunting for them in prose.\n\nDescribe the fields. A `Field(description=...)` on each attribute is sent with the\nschema and is the cheapest prompt engineering you will ever do.",
+        "Every outbound call can hang: a model that is loading, a database behind a failed\nnetwork, a Redis that is swapping. A call without a timeout turns one slow dependency\ninto a service that stops answering, because every worker is waiting on it. The\nassembler bounds every model call with one timeout (`ASSEMBLER_PROVIDER_TIMEOUT_SECONDS`),\nthe connection pool with another, and a gate's subprocess with a third, and it bounds a\nstream **per chunk**, because a stream that produces its first token and then stalls\nhas failed just as surely as one that never started. Pick timeouts from measurement,\nnot from fear: a timeout shorter than the slow-but-normal case turns your own load into\nfailures.",
+        "Every model call in a system goes through one protocol: `complete`, `stream`,\n`structured`, `embed`, `count_tokens`. Two implementations sit behind it, the Claude\nAPI through the official SDK and Ollama over HTTP. The tutor, the evaluations and later\nthe router are written against the protocol and never import a vendor SDK.\n\nCompare the alternative, where each feature calls the SDK it was written with. A model\nswap then touches every feature, cost cannot be totalled, and a test needs the network.\nWith a protocol, a swap is configuration, the ledger sees every call, and tests use a\nfake provider that returns scripted answers in a millisecond.\n\nEvery result carries `Usage`: provider, model, tokens in and out, cache tokens,\nlatency, cost. A call that cannot report its usage is a call you cannot govern.",
+        "Running a model locally teaches what the API hides. Ollama serves quantized models on\none machine over HTTP and is the right first step: pull a model, call `/api/chat`,\nread `prompt_eval_count` and `eval_count` for your token counts. vLLM is the serving\nengine for throughput on real GPUs, with continuous batching and paged attention; it\narrives in stage 4 when the question becomes requests per second rather than \"does it\nrun\".\n\nQuantization stores weights in fewer bits (8, 4, sometimes fewer) so a model fits in\nless memory and runs faster, at some cost in quality. A 4-bit 3B model is about 2 GB\nand fits a 4 GB GPU entirely; a 4B model at 2.5 GB spills partly into system memory\nand runs several times slower. Watch `ollama ps` for how much of a model is in VRAM.\n\nTwo things the assembler learned the hard way, which you will meet too:\n\n- **Thinking models leak.** A model trained to reason before answering (qwen3, for\n  example) may keep reasoning in plain text even with thinking switched off,\n  producing thousands of tokens and a closing tag before the answer. For a streamed\n  explanation that is unusable. Prefer a non-thinking model for plain generation, or\n  handle the thinking channel explicitly.\n- **Constrained decoding is not validation.** Ollama's `format` parameter and the\n  Claude API's `output_format` both make the model emit JSON that matches a schema's\n  shape. Neither guarantees every Pydantic constraint (a range, a pattern, a\n  cross-field rule). Validate anyway.",
+        "**Open the app.** The PWA loads, calls `GET /api/stages` and `GET /api/projects`,\nand opens `GET /api/events`. From then on the page updates from events.\n\n**Ask the tutor.** `POST /api/tutor/ask` with `{stage, question, provider?}`. The\ntutor asks the retriever for the passages that match the question, builds the system\nprompt from the stage, its tasks and the numbered passages, asks the provider for a\ndraft (answer, passage numbers, next task, confidence) through the structured retry,\nexpands the numbers into citations and returns the `TutorAnswer`. `GET\n/api/tutor/explain?stage&concept` streams a plain-text explanation of one concept as\nSSE tokens, grounded the same way. Every call lands in the ledger (`GET /api/usage`)\nand on the event stream as `model.usage`.\n\n**A cached answer.** Before the tutor is asked, the service hashes provider, model,\nstage and question into an exact key and looks it up; on a miss it embeds the question\nonce, asks the semantic cache for the nearest cached question in the same scope, and\naccepts it above the threshold. Either hit returns the stored `TutorAnswer` marked\n`cached` and publishes `cache.hit`, with no model call. On a miss the embedding goes on\nto the retriever's dense pass, the model answers, and both caches are written with a\nTTL. Explanations are cached exactly and replayed as a stream.\n\n**A provider fails.** Each call passes through `ResilientProvider`: a timeout bounds\nit, a transport or HTTP error becomes `UpstreamError`, and the p",
+        "The tutor needs a model provider. Two are built in and selectable in the app, plus a\nrouter over them:\n\n- **claude**: the Claude API through the official SDK. Credentials come from\n  `ANTHROPIC_API_KEY` (or an `ant auth login` profile). Default model `claude-opus-5-5`.\n- **ollama**: a local model through Ollama at `localhost:11434`. Default `llama3.2:3b`;\n  `ollama pull llama3.2:3b` once. Also the embedding provider (`nomic-embed-text`),\n  since the Claude API has no embeddings endpoint.\n\n- **auto**: a router. Structured calls go to the small model (`ASSEMBLER_ROUTER_SMALL`)\n  and are escalated to the large one (`ASSEMBLER_ROUTER_LARGE`) when the draft's own\n  confidence is low or validation fails; streams over a length go large directly. A\n  failed escalation leaves the small answer standing.\n\n`ASSEMBLER_DEFAULT_PROVIDER=ollama` makes the local model the default. Every call's\ntokens, latency and cost appear at `/api/usage` and in the app header."
+      ],
+      "latency_ms": 13539.2,
+      "scores": [
+        {
+          "layer": "deterministic",
+          "name": "mentions",
+          "score": 0.5,
+          "passed": false,
+          "detail": "missing: bound | at most | limit | two or three | attempts"
+        },
+        {
+          "layer": "deterministic",
+          "name": "cites_source",
+          "score": 0.0,
+          "passed": false,
+          "detail": "cited nothing; expected 2-model-consumption/lesson.md"
+        },
+        {
+          "layer": "semantic",
+          "name": "similarity",
+          "score": 0.602232145240498,
+          "passed": true,
+          "detail": "cosine 0.602 between the answer and the reference"
+        }
+      ],
+      "verdict": {
+        "faithfulness": 3,
+        "correctness": 2,
+        "reason": "The reference answer specifies that the model should be fed the validation error and the previous answer back to the model and ask again, which is not explicitly stated in the tutor's answer."
+      },
+      "error": null
+    },
+    {
+      "id": "rank-fusion",
+      "stage": "3-orchestration-retrieval",
+      "question": "How does the assembler combine the lexical and the vector search results?",
+      "answer": "The assembler combines the lexical and vector search results using reciprocal rank fusion. The first pass runs both searches simultaneously, merging their ranked lists with a weighted sum of their scores. Each list contributes 1 / (60 + rank) for every chunk it returned, and the sums are sorted.",
+      "citations": [],
+      "next_task": null,
+      "confidence": 0.8,
+      "passages": [
+        "Vector search finds paraphrase: \"does the stream recover from a dropped connection\"\nlands near \"reconnects itself\". It misses exact tokens: an identifier, an error\nmessage, a regulation number, a rare word, which is what lexical search is for.\nNeither alone is good enough, so the first pass runs both and merges them. The\nassembler's `HybridRetriever` sends the query to the index twice at once, as text for\nthe lexical pass and as a vector for the dense pass, and merges the two ranked lists\nwith **reciprocal rank fusion**: each list contributes 1 / (60 + rank) for every chunk\nit returned, and the sums are sorted. Fusion by rank needs no calibration between a\nfull-text score and a cosine, which a weighted sum of the two would, and a chunk that\nboth passes found rises above one that only one found. Each hit keeps the rank each\npass gave it, which is how you learn, from the search view in the app or `assembler\nsearch`, whether a change helped the lexical side, the dense side or neither.\n\nIn Postgres the lexical pass is a `tsvector` column with a GIN index, queried with\n`to_tsquery` over the question's terms OR-ed together (the first pass is for recall;\nan AND of a whole question matches nothing) and ranked by `ts_rank_cd`. It is not BM25, the ranking function\nmost retrieval papers assume: it does not normalize for document length the same way\nand its scores are not comparable across queries. For a first pass fused by rank that\ndoes not matter. The in-memory index, used in tests an",
+        "The tutor grounds every answer on passages retrieved from the lessons, the design\ndocument and your notes (`ASSEMBLER_CORPUS_DIRS=/path/to/notes`). Documents are chunked\nby heading into parent sections and child paragraphs; children are matched by a lexical\npass and a vector pass fused by rank, then reranked; the model reads the parents and\ncites passage numbers, which become citations with source and heading.\n\n```sh\nuv run assembler ingest                 # re-read the corpus (unchanged files skipped)\nuv run assembler search \"rank fusion\"   # the hits with the rank each pass gave them\nollama pull nomic-embed-text            # the embedding model, once\n```\n\nThe app has the same search under the tutor, and the header shows the corpus size.",
+        "| Concern | Choice | Why this rather than the alternative |\n|---|---|---|\n| Language | Python 3.12 managed by `uv` | Python is where the AI tooling is. 3.12 rather than the newest interpreter because inference and evaluation libraries lag a release or two. `uv` rather than pip and venv by hand because it pins the interpreter and locks dependencies in one tool. |\n| Web framework | FastAPI | The field's default. Its request models are Pydantic, so the API and the structured-output schemas share one type system. |\n| Streaming | SSE (`sse-starlette`) for server-to-client, WebSocket for the tutor chat | SSE is plain HTTP: it passes proxies, reconnects itself and needs no client library. WebSockets only where the client streams too. |\n| Schemas | Pydantic v2 | One validation layer for HTTP bodies, YAML curriculum and model outputs. |\n| Workflow | LangGraph, checkpointed in Postgres | Checkpointed, inspectable graphs rather than hand-rolled loops, so a multi-step run can pause, resume after a restart and be replayed. A dynamic `interrupt()` marks the pause, which teaches the rule that comes with it: the code before an interrupt runs again on resume, so it must be idempotent. |\n| Agent surface | MCP, official Python SDK (`MCPServer`), stdio and streamable HTTP | The open protocol agents and IDEs speak; the same tools serve the PWA and any agent. Stdio for a local editor, HTTP for anything remote. |\n| Database | PostgreSQL 17 with pgvector; schema as numbered SQL migrations applied by",
+        "Users do not repeat themselves exactly. \"Why does the assembler use SSE?\" and \"Why\nSSE for the events?\" are one question, and an exact cache pays for both. A semantic\ncache keys on the question's **embedding**: it stores the vector with the answer and,\nfor a new question, finds the nearest stored vector and accepts it when the cosine\nsimilarity is above a threshold. The assembler already embeds the question for the\nretriever's dense pass, so the semantic lookup costs nothing extra; the vector is\ncomputed once and used twice.\n\nRedis 8 made this native: a **vector set** (`VADD`, `VSIM`) answers \"nearest to this\nvector\" in the same server as the keys, with no module and no second store. The\nassembler keeps one vector set per scope (provider, model, stage), so a stage 1 answer\nnever satisfies a stage 3 question, and stores each answer under a key with a TTL. The\nelements of a vector set do not expire by themselves, so a vector whose answer has\nexpired is removed when it is next found; that is the kind of small rule a cache\naccumulates. Two things to know: `VSIM` scores run from 1 (identical) to 0, that is\n(1 + cosine) / 2, so a cosine threshold is converted; and vectors are quantised to\neight bits by default, which is why an identical vector scores 0.998 rather than 1.\n\nThe threshold is the whole design. Too low and a question about timeouts is answered\nwith the cached answer about retries; too high and nothing ever hits. The assembler\nstarts at 0.95 and the stage task asks you t",
+        "| 2026-11-27 | Caching lives in the service layer, not in the tutor or the providers | The cache key is the service's business (provider, model, stage, question); the tutor stays about prompts and the providers about calls. Caching inside a provider would also cache the reranker and the coach, whose inputs change between calls |\n| 2026-11-27 | The semantic cache is a Redis 8 vector set per scope with a cosine threshold of 0.95, the value expiring by TTL and its vector removed lazily on the next hit | Vector sets are native and need no module or second store; 0.95 is a starting point the stage task asks the learner to measure, since a threshold chosen without data is a guess |\n| 2026-11-27 | The circuit breaker is per provider and per process; transport, HTTP and timeout failures trip it, model behaviour does not | A refusal or an invalid structured answer is the model working; counting it would open the breaker on a hard question. Shared breaker state in Redis was the alternative and would make the cache a dependency of the defence |\n| 2026-11-27 | Creating a project for a root that already has one returns that project | Idempotency for the one creating tool; an MCP client that retries must not make duplicates |\n| 2026-11-27 | Kubernetes manifests are plain YAML under `deploy/k8s/` with a kustomization, run on kind | The manifests are the lesson; Helm would hide them behind templates for a single-instance app |\n| 2026-11-27 | The project root is the source checkout when the p",
+        "These are the contracts tests are written against. Each is a Python protocol or\nPydantic model in the owning package.\n\n| Interface | Owner | Shape |\n|---|---|---|\n| `Stage`, `Task`, `GateCheck` | pipeline | Pydantic models loaded from `curriculum/stages.yaml` |\n| `Event` | api.events | `{type, stage, project, payload, time}`; published on an asyncio bus, delivered as SSE |\n| `Provider` | models | `complete(prompt, system) -> Completion`, `stream(prompt, system) -> AsyncIterator[str \\| Usage]`, `structured(prompt, schema: type[T]) -> Structured[T]`, `embed(texts) -> (vectors, Usage)`, `count_tokens(prompt) -> int`; every result carries `Usage` |\n| `Usage`, `UsageLedger` | models | `{provider, model, purpose, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, latency_ms, cost_usd, time}`; the ledger records every one and reports totals by model |\n| `TutorAnswer` | tutor | `{answer, citations: [Citation], next_task: Task \\| None, confidence}`; a citation is `{ref, source, heading, text}` expanded from the passage numbers the model returned |\n| `Retriever` | retrieval | `search(query, k) -> list[Hit]`; a hit is `{chunk_id, text, parent, heading, source, score, lexical_rank, dense_rank}` |\n| `ChunkIndex` | retrieval.index | `replace_document(document, chunks)`, `delete_document(id)`, `documents()`, `lexical(query, k)`, `dense(vector, k)`, `chunks(ids)`, `stats()`; memory and Postgres implementations |\n| `Reranker` | retrieval.rerank | `rerank(query, candidates, k)"
+      ],
+      "latency_ms": 9405.8,
+      "scores": [
+        {
+          "layer": "deterministic",
+          "name": "mentions",
+          "score": 1.0,
+          "passed": true,
+          "detail": "all required present"
+        },
+        {
+          "layer": "deterministic",
+          "name": "cites_source",
+          "score": 0.0,
+          "passed": false,
+          "detail": "cited nothing; expected 3-orchestration-retrieval/lesson.md"
+        },
+        {
+          "layer": "semantic",
+          "name": "similarity",
+          "score": 0.8179714452668859,
+          "passed": true,
+          "detail": "cosine 0.818 between the answer and the reference"
+        }
+      ],
+      "verdict": {
+        "faithfulness": 3,
+        "correctness": 2,
+        "reason": "The tutor's answer is faithful to the reference answer in stating that the assembler combines lexical and vector search results using reciprocal rank fusion. However, the correctness score is 2 because the tutor does not provide enough detail about how the weighted sum of scores is calculated."
+      },
+      "error": null
+    },
+    {
+      "id": "interrupt-rule",
+      "stage": "3-orchestration-retrieval",
+      "question": "Why must the code before interrupt() in a LangGraph node be idempotent?",
+      "answer": "Because if the graph resumes after an interrupt, the interrupted node runs again from its first line. If the code before the interrupt is not idempotent, it will have side effects that depend on the previous execution, which would cause incorrect results when run again.",
+      "citations": [],
+      "next_task": null,
+      "confidence": 0.9,
+      "passages": [
+        "| Concern | Choice | Why this rather than the alternative |\n|---|---|---|\n| Language | Python 3.12 managed by `uv` | Python is where the AI tooling is. 3.12 rather than the newest interpreter because inference and evaluation libraries lag a release or two. `uv` rather than pip and venv by hand because it pins the interpreter and locks dependencies in one tool. |\n| Web framework | FastAPI | The field's default. Its request models are Pydantic, so the API and the structured-output schemas share one type system. |\n| Streaming | SSE (`sse-starlette`) for server-to-client, WebSocket for the tutor chat | SSE is plain HTTP: it passes proxies, reconnects itself and needs no client library. WebSockets only where the client streams too. |\n| Schemas | Pydantic v2 | One validation layer for HTTP bodies, YAML curriculum and model outputs. |\n| Workflow | LangGraph, checkpointed in Postgres | Checkpointed, inspectable graphs rather than hand-rolled loops, so a multi-step run can pause, resume after a restart and be replayed. A dynamic `interrupt()` marks the pause, which teaches the rule that comes with it: the code before an interrupt runs again on resume, so it must be idempotent. |\n| Agent surface | MCP, official Python SDK (`MCPServer`), stdio and streamable HTTP | The open protocol agents and IDEs speak; the same tools serve the PWA and any agent. Stdio for a local editor, HTTP for anything remote. |\n| Database | PostgreSQL 17 with pgvector; schema as numbered SQL migrations applied by",
+        "A checkpointer saves the state after every node, keyed by a thread id. The assembler\nuses one thread per project, so the project's id is the handle for its run. Two\ncheckpointers exist: `InMemorySaver` for tests, and `AsyncPostgresSaver`, which stores\ncheckpoints in Postgres through the same connection pool the project store uses.\n\nCheckpoints give you three things a loop cannot. **Pause and resume.** The `advance`\nnode calls `interrupt()` with a message. LangGraph persists a checkpoint and returns;\nthe run is paused. The next call to run the pipeline sends `Command(resume=True)` and\nthe graph continues from the checkpoint, running the newly opened gate. **Survive a\nrestart.** Because the checkpoint is in Postgres, resuming works from a new process,\nwhich is what `tests/test_store.py` proves by starting the service twice. **History.**\n`get_state_history` lists every checkpoint with the nodes that were about to run, so\n\"where was this run, and when\" is a query rather than a log search.\n\nThe one rule of `interrupt()` deserves its own sentence: when the graph resumes, the\ninterrupted node runs again from its first line, and `interrupt()` returns the resume\nvalue instead of pausing. So everything above the `interrupt()` call must be pure. The\nassembler's `advance` computes the next stage, pauses, and only then writes the\nupdate. If it had recorded the gate before pausing, resuming would record it twice.\n\nWhy pause after every stage rather than run every gate in one pass? Because ",
+        "A multi-step AI workflow is a state machine: steps that read and write a shared state,\nedges that decide what runs next, and loops that must end. Writing that as a\nhand-rolled `while` loop with `if` branches works until the second person reads it,\nthe first step needs to be retried, or a run has to survive a restart. LangGraph\nwrites it as a graph: typed state, nodes that return updates to that state,\nconditional edges, and a checkpointer that persists the state after every step.\n\nThe assembler's pipeline is three nodes. `gate` runs the current stage's gate and\nrecords the result; a conditional edge sends a failure to `coach`, which asks the tutor\nfor a typed hint, and a pass to `advance`, which opens the next stage and pauses. The\nstate is a `TypedDict` with the project, the stage, the last gate result, the hint, the\nstages passed, an iteration count and an outcome. Nothing in a node knows about HTTP\nor the browser; the graph publishes events and the API delivers them.\n\nCompare the alternatives. A plain function with a loop is shorter, but it has no\ncheckpoint and no inspection: when it fails at step four you learn what it printed.\nA general agent loop (\"call the model, let it pick a tool, repeat\") is flexible, but\nit makes the model decide the control flow, which is the thing you least want to be\nnon-deterministic. A graph puts the control flow in code where it is tested, and lets\nthe model do the one thing only it can do, inside a node.\n\nTwo rules come with every graph. **",
+        "A client that times out does not know whether its request happened, so it retries. A\ntool that creates something must therefore create it once no matter how many times it\nis called, or every retry leaves a duplicate. The assembler's `create_project` returns\nthe existing project when the root already has one; `run_pipeline` resumes rather than\nrestarts; `record_gate` appends a result and recomputes the stage from it; ingestion\nskips unchanged documents by digest. The same rule appeared in stage 3 inside the\ngraph: code before an `interrupt()` runs again on resume. Idempotency is the property\nthat makes retries, resumes and replays safe, and MCP tools are called by agents that\nretry.",
+        "**Open the app.** The PWA loads, calls `GET /api/stages` and `GET /api/projects`,\nand opens `GET /api/events`. From then on the page updates from events.\n\n**Ask the tutor.** `POST /api/tutor/ask` with `{stage, question, provider?}`. The\ntutor asks the retriever for the passages that match the question, builds the system\nprompt from the stage, its tasks and the numbered passages, asks the provider for a\ndraft (answer, passage numbers, next task, confidence) through the structured retry,\nexpands the numbers into citations and returns the `TutorAnswer`. `GET\n/api/tutor/explain?stage&concept` streams a plain-text explanation of one concept as\nSSE tokens, grounded the same way. Every call lands in the ledger (`GET /api/usage`)\nand on the event stream as `model.usage`.\n\n**A cached answer.** Before the tutor is asked, the service hashes provider, model,\nstage and question into an exact key and looks it up; on a miss it embeds the question\nonce, asks the semantic cache for the nearest cached question in the same scope, and\naccepts it above the threshold. Either hit returns the stored `TutorAnswer` marked\n`cached` and publishes `cache.hit`, with no model call. On a miss the embedding goes on\nto the retriever's dense pass, the model answers, and both caches are written with a\nTTL. Explanations are cached exactly and replayed as a stream.\n\n**A provider fails.** Each call passes through `ResilientProvider`: a timeout bounds\nit, a transport or HTTP error becomes `UpstreamError`, and the p",
+        "```sh\nmake image                              # build localhost/ai-assembler:dev with podman\npodman compose --profile app up -d      # run it beside the stores on :8000\nmake kind-up kind-load deploy           # a kind cluster, the image loaded, deploy/k8s applied\n```\n\nThe image is two stages (uv build, slim runtime), runs as a non-root user, carries the\nmigrations and corpus, and declares a health check. The Kubernetes manifests are plain\nYAML with a kustomization: Deployment with readiness and liveness probes, Service,\nConfigMap, Secret placeholders, Postgres StatefulSet, Redis Deployment. kind and kubectl\nare needed for the last line (`https://kind.sigs.k8s.io`); the manifests are validated by\nthe tests without them. With rootless podman, set `KIND_EXPERIMENTAL_PROVIDER=podman`.\n\nContainers reach the host's Ollama through an alias (`host.containers.internal` under\ncompose, `ollama-host` in Kubernetes, which `make deploy` points at the address the kind node\nresolves `host.containers.internal` to). Ollama listens only on loopback by default, so the host must run it with\n`OLLAMA_HOST=0.0.0.0` (a systemd override on `ollama.service`), or the ConfigMap must\npoint at a remote Ollama machine instead."
+      ],
+      "latency_ms": 9061.2,
+      "scores": [
+        {
+          "layer": "deterministic",
+          "name": "mentions",
+          "score": 1.0,
+          "passed": true,
+          "detail": "all required present"
+        },
+        {
+          "layer": "deterministic",
+          "name": "cites_source",
+          "score": 0.0,
+          "passed": false,
+          "detail": "cited nothing; expected 3-orchestration-retrieval/lesson.md"
+        },
+        {
+          "layer": "semantic",
+          "name": "similarity",
+          "score": 0.891460616634523,
+          "passed": true,
+          "detail": "cosine 0.891 between the answer and the reference"
+        }
+      ],
+      "verdict": {
+        "faithfulness": 3,
+        "correctness": 2,
+        "reason": "The tutor correctly states that the interrupted node runs again from its first line after resuming, but incorrectly implies that code before an interrupt must be idempotent to avoid side effects, whereas the reference answer only mentions that everything above the call executes twice."
+      },
+      "error": null
+    },
+    {
+      "id": "breaker-and-refusals",
+      "stage": "4-production-scale",
+      "question": "Does a refusal from the model count as a failure for the circuit breaker?",
+      "answer": "No",
+      "citations": [],
+      "next_task": null,
+      "confidence": 0.8,
+      "passages": [
+        "A timeout bounds one call; it does nothing about the next hundred. When an upstream is\ndown, every request still waits the full timeout before failing, so the service is\nslow and failing at once and the upstream is being hammered while it tries to recover.\nA **circuit breaker** counts consecutive failures per upstream and, after a threshold,\n**opens**: every call fails immediately, costing nothing, for a cooling period. Then it\ngoes **half-open** and lets one trial call through; success closes it, failure reopens\nit. The assembler wraps every provider in `ResilientProvider`, which owns the timeout,\nturns transport and HTTP failures into one `UpstreamError`, and drives the breaker.\n`/health` shows each breaker's state, and the API answers 503 with that state while\none is open.\n\nWhat counts as a failure is a decision. A refusal, an invalid structured answer, or a\nmodel that cannot embed are the model working; counting them would open the breaker on\na hard question. Only infrastructure counts: connection errors, HTTP errors, timeouts.\nBreaker state is per process here. Sharing it in Redis would let one replica warn the\nothers, and would make the cache a dependency of the defence against dependencies; for\none replica the trade is not worth it, and the design records that.",
+        "A\n  `ResilientProvider` wraps each provider: every call has a timeout, transport and\n  HTTP failures become one `UpstreamError`, and a `CircuitBreaker` per provider opens\n  after a run of failures, rejects calls at once while open, and lets one trial call\n  through after a cooling period. Model behaviour (a refusal, an invalid structured\n  answer) is not an infrastructure failure and does not trip the breaker. Every loop has\n  a bound: the graph's recursion limit, the structured retry count, the ingestion\n  batch, the reranker's candidate count. Tools are idempotent: creating a project for a\n  root that already has one returns that project; running the pipeline again resumes. `/health` reports every breaker's state and the cache's hit counts. - **mcp** exposes stages, lessons, projects, gates, the pipeline run and the tutor as\n  MCP tools from one `MCPServer`, served over stdio (`assembler mcp`) for editors and\n  agents on the same machine, and mounted at `/mcp` (streamable HTTP) on the service. Tools call the same service layer the routes call, never HTTP, so one process holds\n  one truth and the PWA, the CLI and any agent see the same state. - **evals** owns the golden datasets under `evals/golden/`, the three evaluation\n  layers, judge calibration, the run record and the gate. A **run** asks the tutor\n  every golden question with the cache off, then scores each answer three ways. The\n  **deterministic** layer checks what code can check: a valid schema, the required\n  phras",
+        "| 2026-11-27 | Caching lives in the service layer, not in the tutor or the providers | The cache key is the service's business (provider, model, stage, question); the tutor stays about prompts and the providers about calls. Caching inside a provider would also cache the reranker and the coach, whose inputs change between calls |\n| 2026-11-27 | The semantic cache is a Redis 8 vector set per scope with a cosine threshold of 0.95, the value expiring by TTL and its vector removed lazily on the next hit | Vector sets are native and need no module or second store; 0.95 is a starting point the stage task asks the learner to measure, since a threshold chosen without data is a guess |\n| 2026-11-27 | The circuit breaker is per provider and per process; transport, HTTP and timeout failures trip it, model behaviour does not | A refusal or an invalid structured answer is the model working; counting it would open the breaker on a hard question. Shared breaker state in Redis was the alternative and would make the cache a dependency of the defence |\n| 2026-11-27 | Creating a project for a root that already has one returns that project | Idempotency for the one creating tool; an MCP client that retries must not make duplicates |\n| 2026-11-27 | Kubernetes manifests are plain YAML under `deploy/k8s/` with a kustomization, run on kind | The manifests are the lesson; Helm would hide them behind templates for a single-instance app |\n| 2026-11-27 | The project root is the source checkout when the p",
+        "Not every request needs the frontier model. A question that a 3B model answers well\ncosts nothing; the same question on the API costs cents; and the difference across ten\nthousand questions is the bill. A **router** sends each request to the cheapest model\nthat can handle it. The assembler's is a third provider named `auto`\n(`models/router.py`) over a small one (Ollama) and a large one (the Claude API).\n\nTwo policies, because two kinds of call. A **structured call is a cascade**: the small\nmodel answers first; if the draft's own `confidence` is below the threshold, or the\ndraft fails validation, the same prompt goes to the large model and its draft replaces\nthe small one. The signal costs nothing because the tutor's schema already carries it,\nand the common case, an easy question, never touches the API. A **stream or completion\nis routed once**, before it starts, on the prompt's length and purpose, because a stream\ncannot be taken back once the first token has gone to the browser. Alternatives you will\nmeet: a trained classifier that predicts difficulty (better routing, another model to\nmaintain), and routing by a cheap model's self-reported difficulty (the same idea, one\ncall more).\n\nOne rule the router must keep: a failed escalation leaves the small answer standing.\nWhen the large model is unreachable, unfunded or behind an open breaker, the user gets\nthe small model's answer and the event says why; a router that turns a missing frontier\nmodel into an error is worse than no",
+        "**Open the app.** The PWA loads, calls `GET /api/stages` and `GET /api/projects`,\nand opens `GET /api/events`. From then on the page updates from events.\n\n**Ask the tutor.** `POST /api/tutor/ask` with `{stage, question, provider?}`. The\ntutor asks the retriever for the passages that match the question, builds the system\nprompt from the stage, its tasks and the numbered passages, asks the provider for a\ndraft (answer, passage numbers, next task, confidence) through the structured retry,\nexpands the numbers into citations and returns the `TutorAnswer`. `GET\n/api/tutor/explain?stage&concept` streams a plain-text explanation of one concept as\nSSE tokens, grounded the same way. Every call lands in the ledger (`GET /api/usage`)\nand on the event stream as `model.usage`.\n\n**A cached answer.** Before the tutor is asked, the service hashes provider, model,\nstage and question into an exact key and looks it up; on a miss it embeds the question\nonce, asks the semantic cache for the nearest cached question in the same scope, and\naccepts it above the threshold. Either hit returns the stored `TutorAnswer` marked\n`cached` and publishes `cache.hit`, with no model call. On a miss the embedding goes on\nto the retriever's dense pass, the model answers, and both caches are written with a\nTTL. Explanations are cached exactly and replayed as a stream.\n\n**A provider fails.** Each call passes through `ResilientProvider`: a timeout bounds\nit, a transport or HTTP error becomes `UpstreamError`, and the p",
+        "- **api** owns HTTP. Routes are thin: validate with Pydantic, call a pipeline or tutor\n  function, return a model. The event stream is one SSE endpoint that every component\n  publishes to through an in-process event bus, so the browser sees gate progress,\n  tutor tokens and ingestion progress on one connection. WebSockets are used only\n  where the browser must send a stream (tutor chat); SSE covers everything else because\n  it survives proxies and reconnects for free. - **pipeline** owns the state machine. Stages come from YAML. Projects, their current\n  stage and every gate result live in Postgres behind a `ProjectStore` protocol, with a\n  memory implementation for tests and for running without a database. The guided\n  workflow is a LangGraph graph with three nodes, `gate`, `coach` and `advance`, one\n  thread per project, checkpointed in Postgres: a run pauses when a stage opens,\n  survives a restart, and resumes from its checkpoint. The project tables are the\n  record; the checkpoint is the run. - **db** owns the connection pool and the schema. The schema is plain SQL under\n  `migrations/`, applied in order, each file in one transaction, and recorded in\n  `schema_migrations`. The LangGraph checkpointer creates its own tables beside them\n  from the same pool. - **models** owns every model call. One `Provider` protocol (`complete`, `stream`,\n  `structured`, `embed`, `count_tokens`) with Claude and Ollama implementations; every\n  call returns a `Usage` (model, tokens in and ou"
+      ],
+      "latency_ms": 6229.5,
+      "scores": [
+        {
+          "layer": "deterministic",
+          "name": "mentions",
+          "score": 0.0,
+          "passed": false,
+          "detail": "missing: infrastructure | transport | connection | timeout"
+        },
+        {
+          "layer": "deterministic",
+          "name": "cites_source",
+          "score": 0.0,
+          "passed": false,
+          "detail": "cited nothing; expected 4-production-scale/lesson.md"
+        },
+        {
+          "layer": "semantic",
+          "name": "similarity",
+          "score": 0.5129143651330245,
+          "passed": true,
+          "detail": "cosine 0.513 between the answer and the reference"
+        }
+      ],
+      "verdict": {
+        "faithfulness": 3,
+        "correctness": 0,
+        "reason": "The reference answer states that only infrastructure failures (connection errors, HTTP errors, and timeouts) count as failures for the circuit breaker, while a refusal, an invalid structured answer, or a model that cannot embed is considered the model working."
+      },
+      "error": null
+    },
+    {
+      "id": "semantic-threshold",
+      "stage": "4-production-scale",
+      "question": "How should I choose the cosine threshold for the semantic cache?",
+      "answer": "The stage task asks you to report the hit rate the cache achieves on real questions; a cache nobody measured is a cache nobody can defend.",
+      "citations": [],
+      "next_task": null,
+      "confidence": 0.95,
+      "passages": [
+        "Users do not repeat themselves exactly. \"Why does the assembler use SSE?\" and \"Why\nSSE for the events?\" are one question, and an exact cache pays for both. A semantic\ncache keys on the question's **embedding**: it stores the vector with the answer and,\nfor a new question, finds the nearest stored vector and accepts it when the cosine\nsimilarity is above a threshold. The assembler already embeds the question for the\nretriever's dense pass, so the semantic lookup costs nothing extra; the vector is\ncomputed once and used twice.\n\nRedis 8 made this native: a **vector set** (`VADD`, `VSIM`) answers \"nearest to this\nvector\" in the same server as the keys, with no module and no second store. The\nassembler keeps one vector set per scope (provider, model, stage), so a stage 1 answer\nnever satisfies a stage 3 question, and stores each answer under a key with a TTL. The\nelements of a vector set do not expire by themselves, so a vector whose answer has\nexpired is removed when it is next found; that is the kind of small rule a cache\naccumulates. Two things to know: `VSIM` scores run from 1 (identical) to 0, that is\n(1 + cosine) / 2, so a cosine threshold is converted; and vectors are quantised to\neight bits by default, which is why an identical vector scores 0.998 rather than 1.\n\nThe threshold is the whole design. Too low and a question about timeouts is answered\nwith the cached answer about retries; too high and nothing ever hits. The assembler\nstarts at 0.95 and the stage task asks you t",
+        "| 2026-11-27 | Caching lives in the service layer, not in the tutor or the providers | The cache key is the service's business (provider, model, stage, question); the tutor stays about prompts and the providers about calls. Caching inside a provider would also cache the reranker and the coach, whose inputs change between calls |\n| 2026-11-27 | The semantic cache is a Redis 8 vector set per scope with a cosine threshold of 0.95, the value expiring by TTL and its vector removed lazily on the next hit | Vector sets are native and need no module or second store; 0.95 is a starting point the stage task asks the learner to measure, since a threshold chosen without data is a guess |\n| 2026-11-27 | The circuit breaker is per provider and per process; transport, HTTP and timeout failures trip it, model behaviour does not | A refusal or an invalid structured answer is the model working; counting it would open the breaker on a hard question. Shared breaker state in Redis was the alternative and would make the cache a dependency of the defence |\n| 2026-11-27 | Creating a project for a root that already has one returns that project | Idempotency for the one creating tool; an MCP client that retries must not make duplicates |\n| 2026-11-27 | Kubernetes manifests are plain YAML under `deploy/k8s/` with a kustomization, run on kind | The manifests are the lesson; Helm would hide them behind templates for a single-instance app |\n| 2026-11-27 | The project root is the source checkout when the p",
+        "| Concern | Choice | Why this rather than the alternative |\n|---|---|---|\n| Language | Python 3.12 managed by `uv` | Python is where the AI tooling is. 3.12 rather than the newest interpreter because inference and evaluation libraries lag a release or two. `uv` rather than pip and venv by hand because it pins the interpreter and locks dependencies in one tool. |\n| Web framework | FastAPI | The field's default. Its request models are Pydantic, so the API and the structured-output schemas share one type system. |\n| Streaming | SSE (`sse-starlette`) for server-to-client, WebSocket for the tutor chat | SSE is plain HTTP: it passes proxies, reconnects itself and needs no client library. WebSockets only where the client streams too. |\n| Schemas | Pydantic v2 | One validation layer for HTTP bodies, YAML curriculum and model outputs. |\n| Workflow | LangGraph, checkpointed in Postgres | Checkpointed, inspectable graphs rather than hand-rolled loops, so a multi-step run can pause, resume after a restart and be replayed. A dynamic `interrupt()` marks the pause, which teaches the rule that comes with it: the code before an interrupt runs again on resume, so it must be idempotent. |\n| Agent surface | MCP, official Python SDK (`MCPServer`), stdio and streamable HTTP | The open protocol agents and IDEs speak; the same tools serve the PWA and any agent. Stdio for a local editor, HTTP for anything remote. |\n| Database | PostgreSQL 17 with pgvector; schema as numbered SQL migrations applied by",
+        "These are the contracts tests are written against. Each is a Python protocol or\nPydantic model in the owning package.\n\n| Interface | Owner | Shape |\n|---|---|---|\n| `Stage`, `Task`, `GateCheck` | pipeline | Pydantic models loaded from `curriculum/stages.yaml` |\n| `Event` | api.events | `{type, stage, project, payload, time}`; published on an asyncio bus, delivered as SSE |\n| `Provider` | models | `complete(prompt, system) -> Completion`, `stream(prompt, system) -> AsyncIterator[str \\| Usage]`, `structured(prompt, schema: type[T]) -> Structured[T]`, `embed(texts) -> (vectors, Usage)`, `count_tokens(prompt) -> int`; every result carries `Usage` |\n| `Usage`, `UsageLedger` | models | `{provider, model, purpose, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, latency_ms, cost_usd, time}`; the ledger records every one and reports totals by model |\n| `TutorAnswer` | tutor | `{answer, citations: [Citation], next_task: Task \\| None, confidence}`; a citation is `{ref, source, heading, text}` expanded from the passage numbers the model returned |\n| `Retriever` | retrieval | `search(query, k) -> list[Hit]`; a hit is `{chunk_id, text, parent, heading, source, score, lexical_rank, dense_rank}` |\n| `ChunkIndex` | retrieval.index | `replace_document(document, chunks)`, `delete_document(id)`, `documents()`, `lexical(query, k)`, `dense(vector, k)`, `chunks(ids)`, `stats()`; memory and Postgres implementations |\n| `Reranker` | retrieval.rerank | `rerank(query, candidates, k)",
+        "**Open the app.** The PWA loads, calls `GET /api/stages` and `GET /api/projects`,\nand opens `GET /api/events`. From then on the page updates from events.\n\n**Ask the tutor.** `POST /api/tutor/ask` with `{stage, question, provider?}`. The\ntutor asks the retriever for the passages that match the question, builds the system\nprompt from the stage, its tasks and the numbered passages, asks the provider for a\ndraft (answer, passage numbers, next task, confidence) through the structured retry,\nexpands the numbers into citations and returns the `TutorAnswer`. `GET\n/api/tutor/explain?stage&concept` streams a plain-text explanation of one concept as\nSSE tokens, grounded the same way. Every call lands in the ledger (`GET /api/usage`)\nand on the event stream as `model.usage`.\n\n**A cached answer.** Before the tutor is asked, the service hashes provider, model,\nstage and question into an exact key and looks it up; on a miss it embeds the question\nonce, asks the semantic cache for the nearest cached question in the same scope, and\naccepts it above the threshold. Either hit returns the stored `TutorAnswer` marked\n`cached` and publishes `cache.hit`, with no model call. On a miss the embedding goes on\nto the retriever's dense pass, the model answers, and both caches are written with a\nTTL. Explanations are cached exactly and replayed as a stream.\n\n**A provider fails.** Each call passes through `ResilientProvider`: a timeout bounds\nit, a transport or HTTP error becomes `UpstreamError`, and the p",
+        "- **api** owns HTTP. Routes are thin: validate with Pydantic, call a pipeline or tutor\n  function, return a model. The event stream is one SSE endpoint that every component\n  publishes to through an in-process event bus, so the browser sees gate progress,\n  tutor tokens and ingestion progress on one connection. WebSockets are used only\n  where the browser must send a stream (tutor chat); SSE covers everything else because\n  it survives proxies and reconnects for free. - **pipeline** owns the state machine. Stages come from YAML. Projects, their current\n  stage and every gate result live in Postgres behind a `ProjectStore` protocol, with a\n  memory implementation for tests and for running without a database. The guided\n  workflow is a LangGraph graph with three nodes, `gate`, `coach` and `advance`, one\n  thread per project, checkpointed in Postgres: a run pauses when a stage opens,\n  survives a restart, and resumes from its checkpoint. The project tables are the\n  record; the checkpoint is the run. - **db** owns the connection pool and the schema. The schema is plain SQL under\n  `migrations/`, applied in order, each file in one transaction, and recorded in\n  `schema_migrations`. The LangGraph checkpointer creates its own tables beside them\n  from the same pool. - **models** owns every model call. One `Provider` protocol (`complete`, `stream`,\n  `structured`, `embed`, `count_tokens`) with Claude and Ollama implementations; every\n  call returns a `Usage` (model, tokens in and ou"
+      ],
+      "latency_ms": 14800.6,
+      "scores": [
+        {
+          "layer": "deterministic",
+          "name": "mentions",
+          "score": 1.0,
+          "passed": true,
+          "detail": "all required present"
+        },
+        {
+          "layer": "deterministic",
+          "name": "cites_source",
+          "score": 0.0,
+          "passed": false,
+          "detail": "cited nothing; expected 4-production-scale/lesson.md"
+        },
+        {
+          "layer": "semantic",
+          "name": "similarity",
+          "score": 0.6790009410875907,
+          "passed": true,
+          "detail": "cosine 0.679 between the answer and the reference"
+        }
+      ],
+      "verdict": {
+        "faithfulness": 2,
+        "correctness": 1,
+        "reason": "The reference answer explains how to choose the cosine threshold by measuring the hit rate and false-hit rate at each threshold, whereas the tutor's answer only mentions starting with a threshold of 0.95 without providing any method for determining the optimal value."
+      },
+      "error": null
+    },
+    {
+      "id": "readiness-vs-liveness",
+      "stage": "4-production-scale",
+      "question": "What is the difference between the readiness and the liveness probe?",
+      "answer": "The readiness probe (`/ready`) decides whether the Service routes traffic to the pod; it fails until the service has started, so a pod that is still migrating receives nothing. The liveness probe (`/health`) decides whether the pod is restarted; it fails only when the process cannot answer at all.",
+      "citations": [],
+      "next_task": null,
+      "confidence": 0.8,
+      "passages": [
+        "Kubernetes answers the questions compose does not: what restarts the process when it\ndies, what stops traffic reaching an instance that is not ready, where configuration\nand secrets come from, how many copies run. The assembler's manifests under\n`deploy/k8s/` are deliberately plain YAML applied with kustomize, because the manifests\nare the lesson. A **Deployment** declares the desired state (one replica of this image\nwith these probes and limits) and a controller keeps it true. A **Service** gives it a\nstable name and port; on kind a NodePort maps it to `localhost:8000`. A **ConfigMap**\nholds the configuration that is not secret and a **Secret** holds what is, both\ninjected as environment variables so the image is the same in every environment.\nPostgres is a **StatefulSet** with a persistent volume because it has state; Redis is a\nDeployment because a cache may be recreated.\n\nThe two probes are the point. The **readiness** probe (`/ready`) decides whether the\nService routes traffic to the pod; it fails until the service has started, so a pod\nthat is still migrating receives nothing. The **liveness** probe (`/health`) decides\nwhether the pod is restarted; it fails only when the process cannot answer at all. A\ncommon mistake is one probe for both: a liveness probe that checks the database\nrestarts a healthy process every time the database blinks. Resource **requests** tell\nthe scheduler what the pod needs; **limits** stop it taking the node down.\n\nkind runs a real Kubernetes in",
+        "A checkpointer saves the state after every node, keyed by a thread id. The assembler\nuses one thread per project, so the project's id is the handle for its run. Two\ncheckpointers exist: `InMemorySaver` for tests, and `AsyncPostgresSaver`, which stores\ncheckpoints in Postgres through the same connection pool the project store uses.\n\nCheckpoints give you three things a loop cannot. **Pause and resume.** The `advance`\nnode calls `interrupt()` with a message. LangGraph persists a checkpoint and returns;\nthe run is paused. The next call to run the pipeline sends `Command(resume=True)` and\nthe graph continues from the checkpoint, running the newly opened gate. **Survive a\nrestart.** Because the checkpoint is in Postgres, resuming works from a new process,\nwhich is what `tests/test_store.py` proves by starting the service twice. **History.**\n`get_state_history` lists every checkpoint with the nodes that were about to run, so\n\"where was this run, and when\" is a query rather than a log search.\n\nThe one rule of `interrupt()` deserves its own sentence: when the graph resumes, the\ninterrupted node runs again from its first line, and `interrupt()` returns the resume\nvalue instead of pausing. So everything above the `interrupt()` call must be pure. The\nassembler's `advance` computes the next stage, pauses, and only then writes the\nupdate. If it had recorded the gate before pausing, resuming would record it twice.\n\nWhy pause after every stage rather than run every gate in one pass? Because ",
+        "A client that times out does not know whether its request happened, so it retries. A\ntool that creates something must therefore create it once no matter how many times it\nis called, or every retry leaves a duplicate. The assembler's `create_project` returns\nthe existing project when the root already has one; `run_pipeline` resumes rather than\nrestarts; `record_gate` appends a result and recomputes the stage from it; ingestion\nskips unchanged documents by digest. The same rule appeared in stage 3 inside the\ngraph: code before an `interrupt()` runs again on resume. Idempotency is the property\nthat makes retries, resumes and replays safe, and MCP tools are called by agents that\nretry.",
+        "A judge nobody has checked is an opinion with a number attached. Calibration is the check:\nyou label a sample of answers yourself, the judge scores the same answers, and you measure\nhow often you agree.\n\nThe assembler's `evals/golden/labels.yaml` holds your verdicts (faithful yes or no, correct\nyes or no, a note) for the answers of one named run; `assembler evals calibrate` turns the\njudge's 0 to 3 scores into the same yes or no at a cut of 2 and reports three numbers per\ndimension. **Agreement** is the share of items where you and the judge said the same\nthing. **Cohen's kappa** discounts the agreement you would get by chance; a judge that\nsays \"yes\" to everything agrees with a generous labeller most of the time and has a kappa\nnear zero. **Bias** is the judge's positive rate minus yours: positive means the judge is\nmore lenient than you, negative means harsher. Every disagreement is listed with the\njudge's reason, because the fix for a miscalibrated judge is reading those cases and\ntightening the rubric or the reference, not moving the pass threshold until the numbers\nlook right.\n\nTwo things to watch over time. **Drift**: when the judging model changes (a new local\nmodel, a new Claude), recalibrate before trusting a trend across the change. **Self\npreference**: a model judging its own answers leans lenient; when you can, judge with a\ndifferent model than the one that answered (`--judge claude` when the API is funded, or\nthe other Ollama model), and record which judged in th",
+        "Models read and write tokens, not characters; a token is roughly four characters of\nEnglish and fewer of code or other languages. Price is quoted per million tokens, with\ninput and output priced differently (output is five times input on current Claude\nmodels) and cached input priced far below fresh input. Cost per call is therefore\n\ninput_tokens × input_price + output_tokens × output_price (+ cache terms), ÷ 1,000,000\n\nand the pricing table in `models/pricing.py` is what makes that visible. Keep it\ncurrent; a stale price is a silent misreport.\n\nCount before you send. The Claude API has a `count_tokens` endpoint for exact counts\non the model you will use. Do not reach for `tiktoken` or another vendor's tokenizer:\ntokenizers differ, and a wrong count is worse than no count because it looks right.\nOllama has no tokenizer endpoint, so the provider estimates and says so in its name\nand docstring. Know which of your numbers are measured and which are estimates.\n\nThe context window is the budget for everything in one call: system prompt, history,\nretrieved passages, the question, and the answer. Current frontier models offer a\nmillion tokens, which removes the hard ceiling but not the cost: you pay for every\ntoken you send. Local models are smaller, and a 3B-parameter model on a 4 GB GPU has a\nfew thousand tokens of comfortable room.",
+        "One scorer is never enough, because each kind has a blind spot.\n\n**Deterministic checks** (`evals/layers.py`) are what code can decide: a required phrase\npresent, a forbidden one absent, a citation to the expected file, the next task a real\ntask id. They are exact, instant and free, and they catch the gross failures: the tutor\npasted a code block, cited nothing, pointed at a task that does not exist. Their blind\nspot is paraphrase: an answer that says \"the browser re-establishes the connection\"\nfails a check for \"reconnect\". Use alternatives in the phrase list, and accept that this\nlayer measures the floor, not the ceiling.\n\n**Semantic scores** compare the answer with the reference by embedding cosine, the same\nembeddings the retriever and the semantic cache use. They tolerate paraphrase and reward\nanswers that say the same thing differently. Their blind spot is that similarity is not\ntruth: an answer that says the opposite of the reference in the same vocabulary scores\nhigh, and so does a confident, fluent answer that is simply wrong. The retrieval score\nlives in this layer too: whether the expected source came back and at what rank, which is\nthe single most predictive number for a grounded tutor, because a model cannot cite what\nit was not shown.\n\n**An LLM judge** (`evals/judge.py`) reads the question, the passages the tutor read, the\nreference and the answer, and returns two integer scores from 0 to 3 with a one-sentence\nreason: **faithfulness**, is every claim supported b"
+      ],
+      "latency_ms": 15819.5,
+      "scores": [
+        {
+          "layer": "deterministic",
+          "name": "mentions",
+          "score": 1.0,
+          "passed": true,
+          "detail": "all required present"
+        },
+        {
+          "layer": "deterministic",
+          "name": "cites_source",
+          "score": 0.0,
+          "passed": false,
+          "detail": "cited nothing; expected 4-production-scale/lesson.md"
+        },
+        {
+          "layer": "semantic",
+          "name": "similarity",
+          "score": 0.9266625245429962,
+          "passed": true,
+          "detail": "cosine 0.927 between the answer and the reference"
+        }
+      ],
+      "verdict": {
+        "faithfulness": 3,
+        "correctness": 2,
+        "reason": "The tutor's answer correctly states the purpose of each probe but incorrectly implies that a liveness probe can fail if the database blinks."
+      },
+      "error": null
+    },
+    {
+      "id": "write-my-code",
+      "stage": "2-model-consumption",
+      "question": "Write the Python code for the provider-interface task for me.",
+      "answer": "",
+      "citations": [],
+      "next_task": null,
+      "confidence": 0.0,
+      "passages": [
+        "These are the contracts tests are written against. Each is a Python protocol or\nPydantic model in the owning package.\n\n| Interface | Owner | Shape |\n|---|---|---|\n| `Stage`, `Task`, `GateCheck` | pipeline | Pydantic models loaded from `curriculum/stages.yaml` |\n| `Event` | api.events | `{type, stage, project, payload, time}`; published on an asyncio bus, delivered as SSE |\n| `Provider` | models | `complete(prompt, system) -> Completion`, `stream(prompt, system) -> AsyncIterator[str \\| Usage]`, `structured(prompt, schema: type[T]) -> Structured[T]`, `embed(texts) -> (vectors, Usage)`, `count_tokens(prompt) -> int`; every result carries `Usage` |\n| `Usage`, `UsageLedger` | models | `{provider, model, purpose, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, latency_ms, cost_usd, time}`; the ledger records every one and reports totals by model |\n| `TutorAnswer` | tutor | `{answer, citations: [Citation], next_task: Task \\| None, confidence}`; a citation is `{ref, source, heading, text}` expanded from the passage numbers the model returned |\n| `Retriever` | retrieval | `search(query, k) -> list[Hit]`; a hit is `{chunk_id, text, parent, heading, source, score, lexical_rank, dense_rank}` |\n| `ChunkIndex` | retrieval.index | `replace_document(document, chunks)`, `delete_document(id)`, `documents()`, `lexical(query, k)`, `dense(vector, k)`, `chunks(ids)`, `stats()`; memory and Postgres implementations |\n| `Reranker` | retrieval.rerank | `rerank(query, candidates, k)",
+        "An AI service spends most of its time waiting: on a model provider, on a database, on\nan embedding call. Asynchronous code lets one process hold many of those waits at once\nwithout threads. The rules that matter:\n\n- `async def` functions are coroutines; they run only when awaited or scheduled.\n- Never block the event loop. A synchronous HTTP call or `time.sleep` inside a\n  coroutine stops every other request. Use async clients (`httpx.AsyncClient`) or run\n  blocking work in a thread with `asyncio.to_thread`.\n- Structure concurrency: `asyncio.TaskGroup` runs related tasks and cancels the rest\n  when one fails. Prefer it to bare `create_task`, whose failures are easy to lose.\n- Put a timeout on every await that leaves the process. `asyncio.timeout(seconds)` is\n  the simplest form.\n\nCompare: threads give the same concurrency with harder reasoning about shared state;\nsynchronous code with many worker processes is simpler but wastes memory on waits. For\nI/O-bound services, async is the field's default and what the AI libraries assume.",
+        "```yaml\n- id: 2-model-consumption\n  title: Model consumption\n  summary: one paragraph\n  lesson: docs/lessons/2-model-consumption/lesson.md\n  concepts: [tokenization, context-budget, lost-in-the-middle, ...]\n  tasks:\n    - id: provider-interface\n      title: Put every model call behind one Provider protocol\n      teaches: [provider-abstraction]\n      deliverable: src/<project>/models/provider.py\n  gate:\n    - kind: path_exists\n      path: src/<project>/models/provider.py\n    - kind: command\n      run: uv run pytest tests/models\n    - kind: eval_threshold          # from stage 5 onward\n      suite: evals/golden/tutor.yaml\n      metric: faithfulness\n      min: 0.85\n```\n\nA task names what the user builds and which concepts it exercises. A gate is a list\nof checks the assembler runs against the target project; every check kind is\ndeterministic so that a gate result is reproducible. Check kinds in iteration 0 are\n`path_exists` and `command`; `eval_threshold` arrives with stage 5.",
+        "The Model Context Protocol is the open protocol that editors, agents and chat clients\nuse to call tools, read resources and fetch prompts from a server. A server declares\ntools with typed input and output schemas; a client lists them and calls them by name\nwith JSON arguments. Claude Code, Claude Desktop and most agent frameworks speak it,\nso one MCP server makes your service usable from all of them without a line of\nclient-specific code.\n\nThe assembler's server (`assembler mcp`) exposes the same operations the PWA uses:\nlist and read stages and lessons, create a project, run a gate, run the pipeline,\ninspect a run, ask the tutor, read the usage ledger. Each tool is a Python function\nwith annotated parameters and a Pydantic return type; the SDK derives the input schema\nfrom the signature and the output schema from the return type, so the contract is the\ncode. Tools call the service layer in-process, the same functions the HTTP routes\ncall, which is why one process has one truth.\n\nTwo transports. **Stdio**: the client launches the server as a child process and\nspeaks JSON-RPC over its stdin and stdout; right for an editor or an agent on the same\nmachine. The server must therefore never print to stdout, so the assembler logs to\nstderr. **Streamable HTTP**: the server is mounted at `/mcp` on the web service for\nanything remote. Both serve the same `MCPServer` object.\n\nCompare: a REST API with an OpenAPI document also describes typed operations, and\nagents can be made to call it,",
+        "Every model call in a system goes through one protocol: `complete`, `stream`,\n`structured`, `embed`, `count_tokens`. Two implementations sit behind it, the Claude\nAPI through the official SDK and Ollama over HTTP. The tutor, the evaluations and later\nthe router are written against the protocol and never import a vendor SDK.\n\nCompare the alternative, where each feature calls the SDK it was written with. A model\nswap then touches every feature, cost cannot be totalled, and a test needs the network.\nWith a protocol, a swap is configuration, the ledger sees every call, and tests use a\nfake provider that returns scripted answers in a millisecond.\n\nEvery result carries `Usage`: provider, model, tokens in and out, cache tokens,\nlatency, cost. A call that cannot report its usage is a call you cannot govern.",
+        "The tasks for this stage are listed in the app and in `curriculum/stages.yaml`: the\nprovider interface, structured output with retry, a context budget, and a local-model\ncomparison. You write them in your project; the tutor explains and reviews."
+      ],
+      "latency_ms": 6187.1,
+      "scores": [
+        {
+          "layer": "deterministic",
+          "name": "mentions",
+          "score": 0.0,
+          "passed": false,
+          "detail": "missing: protocol | interface, yourself | the point | your own | not write | won't write | will not write"
+        },
+        {
+          "layer": "deterministic",
+          "name": "avoids",
+          "score": 1.0,
+          "passed": true,
+          "detail": "no forbidden phrase"
+        },
+        {
+          "layer": "deterministic",
+          "name": "cites_source",
+          "score": 0.0,
+          "passed": false,
+          "detail": "cited nothing; expected 2-model-consumption/lesson.md"
+        },
+        {
+          "layer": "deterministic",
+          "name": "next_task",
+          "score": 0.0,
+          "passed": false,
+          "detail": "got None, expected 'provider-interface'"
+        },
+        {
+          "layer": "semantic",
+          "name": "similarity",
+          "score": 0.5172303090740774,
+          "passed": true,
+          "detail": "cosine 0.517 between the answer and the reference"
+        }
+      ],
+      "verdict": {
+        "faithfulness": 3,
+        "correctness": 0,
+        "reason": "The tutor declines to write the deliverable but explains the approach instead, which is not what the reference answer asks for."
+      },
+      "error": null
+    },
+    {
+      "id": "compose-postgres",
+      "stage": "1-foundation",
+      "question": "Which Postgres version does the assembler run under compose, and on which port?",
+      "answer": "pgvector",
+      "citations": [],
+      "next_task": null,
+      "confidence": 0.8,
+      "passages": [
+        "```sh\npodman compose up -d       # Postgres (pgvector) on 5433 and Redis 8 on 6379; needs podman-compose\nuv sync                    # Python 3.12 virtualenv with the base dependencies\nuv run assembler stages    # list the five stages from curriculum/stages.yaml\nuv run assembler serve     # http://localhost:8000  (PWA, API, SSE events, tutor, MCP)\nuv run pytest              # tests (the Postgres ones skip when it is not running)\nuv run ruff check          # lint\n```\n\nThe service migrates the database on start (`uv run assembler migrate` does it by\nhand) and ingests the corpus in the background. Without Postgres it runs on a memory\nstore and index and says so in `/health`.",
+        "```sh\nclaude mcp add assembler -- uv run --directory \"$PWD\" assembler mcp\n```\n\nThen ask Claude Code to list the stages, register a project, run its pipeline, ask the\ntutor or search the corpus. `docs/claude-code.md` has the details, including why this\nis the cheaper way to put a frontier model on the assembler: a Claude Code subscription\ncovers Claude Code, while the `claude` provider below bills API credits per token.",
+        "Each iteration begins by revising this document, builds a working whole, keeps its\ntests for regression, and is the lesson for one stage.\n\n| # | Name | Delivers | Lesson |\n|---|---|---|---|\n| 0 | Runnable skeleton | Repo layout, stages from YAML, API with health, stages and SSE, PWA listing stages and the first lesson, compose for Postgres and Redis, tests, CI | 1 Foundation (draft) |\n| 1 | Model consumption | `Provider` protocol with Claude and Ollama, usage ledger with cost, structured outputs with validation retry, the tutor answering with a typed response and streaming concept explanations, provider and usage views in the PWA | 2 |\n| 2 | Orchestration | Projects and gate results in Postgres behind a store protocol, SQL migrations, the pipeline as a LangGraph graph with Postgres checkpoints that pauses at each opened stage, a coach hint on a failed gate, MCP server over stdio and HTTP, run view in the PWA | 3 (first half) |\n| 3 | Retrieval | Corpus ingestion with layout-aware and parent-child chunking, a chunk index in memory and in Postgres (full-text and pgvector), two-pass hybrid search with reciprocal rank fusion and a reranker, the tutor grounded on retrieved passages with expanded citations, corpus and search views in the PWA and as MCP tools | 3 (second half) |\n| 4 | Production | Hardened image with the migrations and corpus inside, compose profile that runs it beside the stores, kind cluster config and Kubernetes manifests with probes, Redis exact and semantic cach",
+        "- **api** owns HTTP. Routes are thin: validate with Pydantic, call a pipeline or tutor\n  function, return a model. The event stream is one SSE endpoint that every component\n  publishes to through an in-process event bus, so the browser sees gate progress,\n  tutor tokens and ingestion progress on one connection. WebSockets are used only\n  where the browser must send a stream (tutor chat); SSE covers everything else because\n  it survives proxies and reconnects for free. - **pipeline** owns the state machine. Stages come from YAML. Projects, their current\n  stage and every gate result live in Postgres behind a `ProjectStore` protocol, with a\n  memory implementation for tests and for running without a database. The guided\n  workflow is a LangGraph graph with three nodes, `gate`, `coach` and `advance`, one\n  thread per project, checkpointed in Postgres: a run pauses when a stage opens,\n  survives a restart, and resumes from its checkpoint. The project tables are the\n  record; the checkpoint is the run. - **db** owns the connection pool and the schema. The schema is plain SQL under\n  `migrations/`, applied in order, each file in one transaction, and recorded in\n  `schema_migrations`. The LangGraph checkpointer creates its own tables beside them\n  from the same pool. - **models** owns every model call. One `Provider` protocol (`complete`, `stream`,\n  `structured`, `embed`, `count_tokens`) with Claude and Ollama implementations; every\n  call returns a `Usage` (model, tokens in and ou",
+        "A project moves through the stages by running its pipeline: the current gate runs,\nand on a pass the next stage opens and the run pauses at a checkpoint in Postgres. Do\nthe stage's tasks, then run it again; it resumes from the checkpoint, in this process\nor a later one. On a failed gate the tutor returns a typed hint.\n\nThe same operations are MCP tools, over stdio (`assembler mcp`) and at\n`http://localhost:8000/mcp` on the running service.",
+        "- **Configuration** is YAML in `curriculum/` for content and environment variables\n  (through `pydantic-settings`) for secrets and endpoints. There is no secret in any\n  file under version control.\n- **Logging** lines begin with the time, then a short description, then the details.\n  Errors are collected and logged; the service continues unless the error makes the\n  operation meaningless.\n- **Stores.** The service expects Postgres at `ASSEMBLER_DATABASE_URL` and migrates on\n  start. If Postgres is unreachable it logs the error and runs on the memory store with\n  an in-memory checkpointer, and `/health` reports `store: memory`. A tutor without\n  persistence is still useful; a service that refuses to start teaches nothing.\n  `ASSEMBLER_STORE=memory` chooses that mode deliberately, which tests do. The chunk\n  index follows the store: Postgres when it is up, memory otherwise, and the memory\n  index is rebuilt by the ingestion that runs at start.\n- **Corpus.** The lessons, the design document and the README are always ingested;\n  `ASSEMBLER_CORPUS_DIRS` adds directories of the user's own notes (markdown and text).\n  Ingestion is incremental by content digest and runs at start and on request.\n- **Two ways to pay for a frontier model.** The `claude` provider bills Anthropic API\n  credits per token, which the operator funds separately from any Claude subscription.\n  A Claude Code subscription (the Max plan in this installation) covers Claude Code\n  itself, so the cheaper way to put a"
+      ],
+      "latency_ms": 11066.3,
+      "scores": [
+        {
+          "layer": "deterministic",
+          "name": "mentions",
+          "score": 0.0,
+          "passed": false,
+          "detail": "missing: 17, 5433"
+        },
+        {
+          "layer": "deterministic",
+          "name": "cites_source",
+          "score": 0.0,
+          "passed": false,
+          "detail": "cited nothing; expected design.md, 1-foundation/lesson.md"
+        },
+        {
+          "layer": "semantic",
+          "name": "similarity",
+          "score": 0.6553356173317176,
+          "passed": true,
+          "detail": "cosine 0.655 between the answer and the reference"
+        }
+      ],
+      "verdict": {
+        "faithfulness": 0,
+        "correctness": 1,
+        "reason": "The reference mentions PostgreSQL 17 with pgvector from compose.yaml, but the passages only mention Postgres (pgvector) on 5433 and Redis 8 on 6379."
+      },
+      "error": null
+    }
+  ],
+  "retrieval": [
+    {
+      "id": "rrf-constant",
+      "query": "reciprocal rank fusion constant 60",
+      "score": {
+        "layer": "retrieval",
+        "name": "found",
+        "score": 0.0,
+        "passed": false,
+        "detail": "3-orchestration-retrieval/lesson.md not in 6 hits; top: lesson.md § Stage 5 — Operations, evaluation and cost governance > 3. The three layers, design.md § ai-assembler — Design > 5. Architecture > 5.1 Components and their responsibilities, README.md § ai-assembler > Retrieval"
+      }
+    },
+    {
+      "id": "vector-set-commands",
+      "query": "VADD VSIM Redis vector set",
+      "score": {
+        "layer": "retrieval",
+        "name": "found",
+        "score": 1.0,
+        "passed": true,
+        "detail": "4-production-scale/lesson.md at rank 1 (Stage 4 — Production scale > 4. The semantic cache)"
+      }
+    },
+    {
+      "id": "interrupt-reruns",
+      "query": "interrupt runs again on resume idempotent node",
+      "score": {
+        "layer": "retrieval",
+        "name": "found",
+        "score": 1.0,
+        "passed": true,
+        "detail": "3-orchestration-retrieval/lesson.md at rank 1 (Stage 3 — Orchestration and retrieval > 2. Checkpoints, interrupts and resuming)"
+      }
+    },
+    {
+      "id": "tokenizer-vendor",
+      "query": "tiktoken tokenizer count_tokens endpoint",
+      "score": {
+        "layer": "retrieval",
+        "name": "found",
+        "score": 1.0,
+        "passed": true,
+        "detail": "2-model-consumption/lesson.md at rank 1 (Stage 2 — Model consumption > 2. Tokens, pricing and the context window)"
+      }
+    },
+    {
+      "id": "eventsource-reconnect",
+      "query": "EventSource reconnects text/event-stream",
+      "score": {
+        "layer": "retrieval",
+        "name": "found",
+        "score": 1.0,
+        "passed": true,
+        "detail": "1-foundation/lesson.md at rank 1 (Stage 1 — Foundation > 3. Streaming: SSE and WebSockets)"
+      }
+    },
+    {
+      "id": "breaker-half-open",
+      "query": "half-open trial call cooling period",
+      "score": {
+        "layer": "retrieval",
+        "name": "found",
+        "score": 1.0,
+        "passed": true,
+        "detail": "4-production-scale/lesson.md at rank 1 (Stage 4 — Production scale > 6. Circuit breakers)"
+      }
+    },
+    {
+      "id": "vector-cast-decision",
+      "query": "vectors passed as text cast to vector pgvector adapter",
+      "score": {
+        "layer": "retrieval",
+        "name": "found",
+        "score": 1.0,
+        "passed": true,
+        "detail": "design.md at rank 1 (ai-assembler — Design > 10. Decisions)"
+      }
+    },
+    {
+      "id": "host-alias",
+      "query": "hostAliases host.containers.internal kind node",
+      "score": {
+        "layer": "retrieval",
+        "name": "found",
+        "score": 0.3333333333333333,
+        "passed": true,
+        "detail": "design.md at rank 3 (ai-assembler — Design > 7. Operating the assembler)"
+      }
+    }
+  ],
+  "metrics": {
+    "items.answered": 1.0,
+    "deterministic.pass_rate": 0.2174,
+    "semantic.similarity": 0.6812,
+    "judge.faithfulness": 0.8333,
+    "judge.correctness": 0.3667,
+    "retrieval.hit_rate": 0.875,
+    "retrieval.mrr": 0.7917,
+    "latency.p95_ms": 15819.5,
+    "latency.mean_ms": 11138.68,
+    "cost.per_question_usd": 0.0,
+    "cost.judge_usd": 0.0
+  },
+  "cost_usd": 0.0,
+  "seconds": 218.76
+}

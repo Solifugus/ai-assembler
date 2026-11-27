@@ -17,6 +17,7 @@
 			<span id="corpus" class="meta" title="documents · chunks in the retrieval corpus (click to re-ingest)"></span>
 			<span id="cache" class="meta" title="cache hits (exact + semantic) / misses"></span>
 			<span id="breakers" class="meta" title="circuit breakers per provider"></span>
+			<span id="budgets" class="meta" title="cost per question · p95 latency · availability, against the budgets (click for the operations report)"></span>
 			<span id="usage" class="meta" title="model calls · tokens · cost">0 calls</span>
 			<span id="status" class="status" title="event stream">●</span>
 			<span id="version"></span>
@@ -57,6 +58,7 @@
 				<button type="submit">Ask</button>
 			</form>
 			<div id="tutor-answer"></div>
+			<details id="trace"><summary>Trace of the last question</summary><div id="trace-tree"></div></details>
 			<div id="tutor-explain"></div>
 			<details id="search">
 				<summary>Search the corpus (what the tutor would read)</summary>

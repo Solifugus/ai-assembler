@@ -99,15 +99,49 @@ resolves `host.containers.internal` to). Ollama listens only on loopback by defa
 `OLLAMA_HOST=0.0.0.0` (a systemd override on `ollama.service`), or the ConfigMap must
 point at a remote Ollama machine instead.
 
+## Evaluation, traces and budgets
+
+```sh
+uv run assembler evals run --provider ollama   # every golden question through the tutor, cache off, three layers
+uv run assembler evals gate                    # thresholds (evals/thresholds.yaml) and regression vs evals/baseline.json
+uv run assembler evals baseline                # promote the latest run to be the baseline
+uv run assembler evals calibrate               # how well the judge agrees with your labels (evals/golden/labels.yaml)
+```
+
+The golden sets live in `evals/golden/`: tutor questions with reference answers, required
+and forbidden phrases and the source a citation must point at, and retrieval queries with
+the passage that must come back. Each answer is scored by deterministic checks, by
+embedding similarity to the reference, and by an LLM judge (faithfulness and correctness,
+0 to 3, with a reason). Runs are written to `evals/runs/` and are not committed; the
+promoted baseline is. `.github/workflows/evals.yml` runs the model-free layers on every
+push and the model layers when the repository has an `ANTHROPIC_API_KEY` secret or an
+`OLLAMA_URL` variable; otherwise it says they were skipped. DeepEval's metrics run on the
+same providers through an adapter (`uv sync --extra operations`).
+
+Every request is traced with OpenTelemetry: `GET /api/traces` returns recent requests as
+span trees (retrieval, rerank, cache, each model call with its tokens and cost) and the
+app shows the last question's trace under the answer. `ASSEMBLER_OTLP_ENDPOINT` exports
+the same spans to Jaeger (`make tracing`, UI on `localhost:16686`) or Langfuse.
+
+`GET /api/operations` reports cost per question, latency p50/p95 per purpose and
+availability against the three budgets in settings; the header shows them.
+`docs/operations.md` is the runbook.
+
 ## Models
 
-The tutor needs a model provider. Two are built in and selectable in the app:
+The tutor needs a model provider. Two are built in and selectable in the app, plus a
+router over them:
 
 - **claude**: the Claude API through the official SDK. Credentials come from
   `ANTHROPIC_API_KEY` (or an `ant auth login` profile). Default model `claude-opus-5-5`.
 - **ollama**: a local model through Ollama at `localhost:11434`. Default `llama3.2:3b`;
   `ollama pull llama3.2:3b` once. Also the embedding provider (`nomic-embed-text`),
   since the Claude API has no embeddings endpoint.
+
+- **auto**: a router. Structured calls go to the small model (`ASSEMBLER_ROUTER_SMALL`)
+  and are escalated to the large one (`ASSEMBLER_ROUTER_LARGE`) when the draft's own
+  confidence is low or validation fails; streams over a length go large directly. A
+  failed escalation leaves the small answer standing.
 
 `ASSEMBLER_DEFAULT_PROVIDER=ollama` makes the local model the default. Every call's
 tokens, latency and cost appear at `/api/usage` and in the app header.
@@ -121,9 +155,10 @@ docs/lessons/        one folder per stage; the lesson is also the tutor's corpus
 curriculum/          stages, tasks and gate checks as data (stages.yaml)
 migrations/          numbered SQL files; applied in order on start
 deploy/              kind cluster config and Kubernetes manifests (kustomize)
-src/assembler/       the service: api, pipeline, models, tutor, retrieval, cache, mcp, evals
+docs/operations.md   the runbook: budgets, what is measured where, what to do when over
+src/assembler/       the service: api, pipeline, models, tutor, retrieval, cache, mcp, evals, observability
 web/                 the progressive web app (no framework)
-evals/golden/        golden datasets for the evaluation gate
+evals/               golden sets, thresholds, the committed baseline; runs/ is local
 tests/               regression tests kept from every iteration
 ```
 

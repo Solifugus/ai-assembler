@@ -1,0 +1,13 @@
+# Your own verdicts on the answers of one run, for judge calibration
+# (`assembler evals calibrate`). Read evals/runs/<run>.json answer by answer and record,
+# per item: `faithful`, every claim is supported by the passages the tutor read;
+# `correct`, the answer says what the reference says; and a short `note`. Relabel when the
+# run changes. Labelling is the learner's work: a judge nobody has checked is an opinion
+# with a number attached (lesson 5, §4). Format:
+#
+#   - item: sse-vs-websockets
+#     faithful: false
+#     correct: false
+#     note: Inverted the lesson; put the chat-interrupt example on the SSE side.
+run: 20261127T163636Z
+labels: []

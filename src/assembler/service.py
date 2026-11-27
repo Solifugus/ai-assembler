@@ -6,6 +6,8 @@ pipeline, ask the tutor) is written once. See docs/design.md §5.
 """
 
 import asyncio
+import time
+from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -13,15 +15,18 @@ from typing import Any
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from assembler import __version__, log
 from assembler.api.events import Event, EventBus
 from assembler.cache import Cache, CacheStats, MemoryCache, RedisCache, cache_key
 from assembler.db import Database
+from assembler.evals.suite import EvalSuite, percentile
 from assembler.models import Provider, Usage, build_providers
 from assembler.models.ledger import UsageLedger
 from assembler.models.resilience import ResilientProvider
+from assembler.models.router import RouterProvider
+from assembler.observability import Telemetry, Trace
 from assembler.pipeline.gates import CheckResult, GateResult, run_gate
 from assembler.pipeline.graph import PipelineRunner
 from assembler.pipeline.projects import (
@@ -62,7 +67,47 @@ class Health(BaseModel):
     corpus: CorpusStatus | None = None
     cache: CacheStats | None = None
     providers: dict[str, BreakerState] = {}
+    tracing: str = "in-process"
     started: datetime | None
+
+
+class RequestRecord(BaseModel):
+    """One tutor request as the caller saw it: the whole operation, not one model call."""
+
+    purpose: str
+    ok: bool
+    latency_ms: float
+    cached: str | None = None
+    time: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class LatencyStats(BaseModel):
+    count: int
+    p50_ms: float
+    p95_ms: float
+    mean_ms: float
+
+
+class Budget(BaseModel):
+    name: str
+    value: float | None
+    limit: float
+    unit: str
+    within: bool | None = Field(description="None until there is something to measure")
+
+
+class OperationsReport(BaseModel):
+    """Cost, latency and availability against the budgets, over this process's lifetime."""
+
+    since: datetime | None
+    questions: int = Field(description="Tutor asks and explains, cached or not")
+    cached: int
+    failed: int
+    cost_usd: float = Field(description="What the questions cost: tutor and retrieval calls")
+    cost_per_question_usd: float | None
+    latency: dict[str, LatencyStats]
+    availability: float | None
+    budgets: list[Budget]
 
 
 class Readiness(BaseModel):
@@ -77,12 +122,23 @@ class ModelInfo(BaseModel):
     default: bool
 
 
+QUESTION_PURPOSES = frozenset(
+    {"tutor.ask", "tutor.explain", "tutor.coach", "retrieval.query", "retrieval.rerank"}
+)
+
+
 class Assembler:
     def __init__(self, settings: Settings, providers: dict[str, Provider] | None = None) -> None:
         self.settings = settings
         self.curriculum: Curriculum = load_curriculum(settings.curriculum)
         self.bus = EventBus()
         self.ledger = UsageLedger(self._on_usage)
+        self.telemetry = Telemetry(
+            store_size=settings.trace_store_size,
+            otlp_endpoint=settings.otlp_endpoint,
+            otlp_headers=settings.otlp_headers,
+        )
+        self._requests: deque[RequestRecord] = deque(maxlen=10000)
         raw = providers if providers is not None else build_providers(settings)
         # Every provider sits behind a timeout and its own circuit breaker.
         self.breakers = {
@@ -94,9 +150,21 @@ class Assembler:
             for name in raw
         }
         self.providers: dict[str, Provider] = {
-            name: ResilientProvider(p, self.breakers[name], settings.provider_timeout_seconds)
+            name: ResilientProvider(
+                p, self.breakers[name], settings.provider_timeout_seconds, self.telemetry
+            )
             for name, p in raw.items()
         }
+        # The router is a third provider over two of the real ones, when both exist.
+        small, large = settings.router_small, settings.router_large
+        if small in self.providers and large in self.providers and small != large:
+            self.providers["auto"] = RouterProvider(
+                self.providers[small],
+                self.providers[large],
+                confidence=settings.router_confidence,
+                long_prompt_tokens=settings.router_long_prompt_tokens,
+                publish=self.publish,
+            )
         self.default_provider = (
             settings.default_provider
             if settings.default_provider in self.providers
@@ -123,6 +191,7 @@ class Assembler:
         self._ingest_task: asyncio.Task | None = None
         self._corpus: CorpusStatus | None = None
         self._cache_stats: CacheStats | None = None
+        self.evals = EvalSuite(self, settings.evals_dir)
         self.started: datetime | None = None
 
     # ---- retrieval wiring ----------------------------------------------------------
@@ -151,9 +220,7 @@ class Assembler:
 
     def corpus_roots(self) -> list[Path]:
         root = self.settings.lessons_root
-        always = [root / "docs" / "lessons", root / "docs" / "design.md"]
-        if root != ROOT:  # a test or custom root: the lessons live under it, the design doc here
-            always = [root / "docs" / "lessons", ROOT / "docs" / "design.md"]
+        always = [root / "docs" / "lessons", ROOT / "docs" / "design.md", ROOT / "README.md"]
         return always + list(self.settings.corpus_dirs)
 
     # ---- lifecycle -----------------------------------------------------------------
@@ -207,6 +274,7 @@ class Assembler:
             candidates=self.settings.retrieval_candidates,
             rerank_candidates=self.settings.rerank_candidates,
             publish=self.publish,
+            telemetry=self.telemetry,
         )
         self.tutor.retriever = self.retriever
         self.ingester = Ingester(
@@ -236,6 +304,7 @@ class Assembler:
         if self.db is not None:
             await self.db.close()
             self.db = None
+        self.telemetry.close()
         self.started = None
         logger.info("assembler stopped")
 
@@ -266,7 +335,54 @@ class Assembler:
             corpus=self._corpus,
             cache=self._cache_stats,
             providers={name: b.status() for name, b in self.breakers.items()},
+            tracing=self.telemetry.exporting_to or "in-process",
             started=self.started,
+        )
+
+    def traces(self, limit: int = 20) -> list[Trace]:
+        return self.telemetry.traces(limit)
+
+    def operations(self) -> OperationsReport:
+        """Cost per question, latency percentiles and availability against the budgets."""
+        requests = list(self._requests)
+        questions = [r for r in requests if r.purpose in ("tutor.ask", "tutor.explain")]
+        cost = sum(u.cost_usd for u in self.ledger.records() if u.purpose in QUESTION_PURPOSES)
+        latency: dict[str, LatencyStats] = {}
+        for purpose in sorted({r.purpose for r in requests}):
+            values = [r.latency_ms for r in requests if r.purpose == purpose and r.ok]
+            if values:
+                latency[purpose] = LatencyStats(
+                    count=len(values),
+                    p50_ms=round(percentile(values, 0.5), 1),
+                    p95_ms=round(percentile(values, 0.95), 1),
+                    mean_ms=round(sum(values) / len(values), 1),
+                )
+        ok = sum(1 for r in questions if r.ok)
+        availability = ok / len(questions) if questions else None
+        per_question = cost / len(questions) if questions else None
+        p95 = latency["tutor.ask"].p95_ms if "tutor.ask" in latency else None
+        s = self.settings
+
+        def budget(name, value, limit, unit, higher_is_better=False) -> Budget:
+            within = None
+            if value is not None:
+                within = value >= limit if higher_is_better else value <= limit
+            return Budget(name=name, value=value, limit=limit, unit=unit, within=within)
+
+        return OperationsReport(
+            since=self.started,
+            questions=len(questions),
+            cached=sum(1 for r in questions if r.cached),
+            failed=len(questions) - ok,
+            cost_usd=round(cost, 6),
+            cost_per_question_usd=round(per_question, 6) if per_question is not None else None,
+            latency=latency,
+            availability=round(availability, 4) if availability is not None else None,
+            budgets=[
+                budget("cost_per_question", per_question, s.budget_cost_per_question_usd, "usd"),
+                budget("latency_p95", p95, s.budget_latency_p95_ms, "ms"),
+                budget("availability", availability, s.budget_availability, "ratio", True),
+            ],
         )
 
     async def refresh_cache_stats(self) -> CacheStats | None:
@@ -341,7 +457,9 @@ class Assembler:
 
     async def ingest(self) -> IngestReport:
         assert self.ingester is not None, "start() first"
-        report = await self.ingester.run()
+        with self.telemetry.span("corpus.ingest") as span:
+            report = await self.ingester.run()
+            span.set_attributes({"documents": report.documents, "embedded": report.embedded})
         await self.corpus()
         return report
 
@@ -358,29 +476,60 @@ class Assembler:
         await self.publish("cache.hit", stage=stage.id, payload={"kind": kind, **payload})
         await self.refresh_cache_stats()
 
-    async def ask(self, stage: Stage, question: str, provider: str | None) -> TutorAnswer:
+    def _record_request(
+        self, purpose: str, clock: float, ok: bool, cached: str | None = None
+    ) -> None:
+        self._requests.append(
+            RequestRecord(
+                purpose=purpose,
+                ok=ok,
+                latency_ms=round((time.perf_counter() - clock) * 1000, 1),
+                cached=cached,
+            )
+        )
+
+    async def ask(
+        self, stage: Stage, question: str, provider: str | None, *, use_cache: bool = True
+    ) -> TutorAnswer:
+        """`use_cache=False` (the evaluation suite) makes every question reach the model."""
         chosen = self.tutor.provider(provider)  # KeyError for an unknown provider, first
+        clock = time.perf_counter()
+        with self.telemetry.span("tutor.ask", stage=stage.id, provider=chosen.name) as span:
+            try:
+                answer = await self._ask(stage, question, provider, chosen, use_cache)
+            except Exception:
+                self._record_request("tutor.ask", clock, ok=False)
+                raise
+            span.set_attribute("cached", answer.cached or "no")
+            self._record_request("tutor.ask", clock, ok=True, cached=answer.cached)
+            return answer
+
+    async def _ask(self, stage, question, provider, chosen, use_cache) -> TutorAnswer:
         await self.publish("tutor.asked", stage=stage.id, payload={"question": question})
+        cache = self.cache if use_cache else None
         scope = self._scope("ask", stage, chosen)
         exact = cache_key(scope, question.strip().lower())
         vector: list[float] | None = None
-        if self.cache is not None:
-            if (hit := await self.cache.get(exact)) is not None:
+        if cache is not None:
+            with self.telemetry.span("cache.exact"):
+                hit = await cache.get(exact)
+            if hit is not None:
                 await self._cache_hit("exact", stage, {"purpose": "tutor.ask"})
                 return TutorAnswer(**{**hit, "cached": "exact"})
             if self.retriever is not None:
                 vector = await self.retriever.embed_query(question)
             if vector is not None:
-                hit = await self.cache.semantic_get(scope, vector, self.settings.semantic_threshold)
+                with self.telemetry.span("cache.semantic"):
+                    hit = await cache.semantic_get(scope, vector, self.settings.semantic_threshold)
                 if hit is not None:
                     await self._cache_hit("semantic", stage, {"purpose": "tutor.ask"})
                     return TutorAnswer(**{**hit, "cached": "semantic"})
         answer = await self.tutor.ask(stage, question, provider, vector=vector)
-        if self.cache is not None:
+        if cache is not None:
             value = answer.model_dump(mode="json")
-            await self.cache.put(exact, value, self.settings.cache_ttl_seconds)
+            await cache.put(exact, value, self.settings.cache_ttl_seconds)
             if vector is not None:
-                await self.cache.semantic_put(scope, vector, value, self.settings.cache_ttl_seconds)
+                await cache.semantic_put(scope, vector, value, self.settings.cache_ttl_seconds)
             await self.refresh_cache_stats()
         await self.publish(
             "tutor.answered", stage=stage.id, payload={"confidence": answer.confidence}
@@ -390,16 +539,25 @@ class Assembler:
     async def explain(self, stage: Stage, concept: str, provider: str | None):
         """Streams an explanation; an exact cache hit replays the stored text."""
         chosen = self.tutor.provider(provider)
+        clock = time.perf_counter()
         key = cache_key(self._scope("explain", stage, chosen), concept.strip().lower())
-        if self.cache is not None and (hit := await self.cache.get(key)) is not None:
-            await self._cache_hit("exact", stage, {"purpose": "tutor.explain"})
-            for word in hit.split(" "):
-                yield word + " "
-            return
-        parts: list[str] = []
-        async for text in self.tutor.explain(stage, concept, provider):
-            parts.append(text)
-            yield text
-        if self.cache is not None:
-            await self.cache.put(key, "".join(parts).strip(), self.settings.cache_ttl_seconds)
-            await self.refresh_cache_stats()
+        with self.telemetry.span("tutor.explain", stage=stage.id, provider=chosen.name) as span:
+            if self.cache is not None and (hit := await self.cache.get(key)) is not None:
+                await self._cache_hit("exact", stage, {"purpose": "tutor.explain"})
+                span.set_attribute("cached", "exact")
+                for word in hit.split(" "):
+                    yield word + " "
+                self._record_request("tutor.explain", clock, ok=True, cached="exact")
+                return
+            parts: list[str] = []
+            try:
+                async for text in self.tutor.explain(stage, concept, provider):
+                    parts.append(text)
+                    yield text
+            except Exception:
+                self._record_request("tutor.explain", clock, ok=False)
+                raise
+            if self.cache is not None:
+                await self.cache.put(key, "".join(parts).strip(), self.settings.cache_ttl_seconds)
+                await self.refresh_cache_stats()
+            self._record_request("tutor.explain", clock, ok=True)

@@ -13,3 +13,6 @@ data:
   # which the Deployment adds as a hostAlias. Change it for a remote Ollama machine.
   ASSEMBLER_OLLAMA_URL: http://ollama-host:11434
   ASSEMBLER_INGEST_ON_START: "true"
+  # Traces stay in the pod (/api/traces) unless an OTLP collector is named here, e.g. a
+  # Jaeger or Langfuse Service in the cluster: ASSEMBLER_OTLP_ENDPOINT: http://jaeger:4318
+  ASSEMBLER_OTLP_ENDPOINT: ""

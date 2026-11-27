@@ -1,6 +1,7 @@
 # The stores, and (with --profile app) the service itself from the Containerfile.
 #   podman compose up -d                   Postgres (pgvector) and Redis for local development
 #   podman compose --profile app up -d     the same plus the assembler image on :8000
+#   podman compose --profile tracing up -d Jaeger, receiving the service's traces over OTLP
 # Needs podman-compose (or docker-compose) as the compose provider. Ollama stays on the
 # host; the container reaches it through host.containers.internal (podman) or
 # host.docker.internal (docker).
@@ -32,6 +33,15 @@ services:
       timeout: 3s
       retries: 10
 
+  jaeger:
+    profiles: [tracing]
+    image: docker.io/jaegertracing/all-in-one:1.62.0   # OTLP in on 4318, UI on 16686
+    ports:
+      - "4318:4318"
+      - "16686:16686"
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+
   assembler:
     profiles: [app]
     build:
@@ -45,6 +55,7 @@ services:
       ASSEMBLER_REDIS_URL: redis://redis:6379/0
       ASSEMBLER_OLLAMA_URL: http://host.containers.internal:11434
       ASSEMBLER_DEFAULT_PROVIDER: ${ASSEMBLER_DEFAULT_PROVIDER:-ollama}
+      ASSEMBLER_OTLP_ENDPOINT: ${ASSEMBLER_OTLP_ENDPOINT:-}   # http://jaeger:4318 with --profile tracing
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     depends_on:
       postgres:

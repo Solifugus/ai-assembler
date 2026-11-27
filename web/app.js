@@ -190,6 +190,64 @@ async function refreshHealth() {
 	try { renderHealth(await api("/health")); } catch (e) { /* header stays as it was */ }
 }
 
+function renderOperations(ops) {
+	const el = $("budgets");
+	const by = Object.fromEntries(ops.budgets.map((b) => [b.name, b]));
+	const fmt = (b, f) => (b.value === null ? "–" : f(b.value));
+	const cls = (b) => (b.within === null ? "" : b.within ? "within" : "over");
+	el.innerHTML = "";
+	const parts = [
+		[by.cost_per_question, fmt(by.cost_per_question, (v) => `$${v.toFixed(4)}/q`)],
+		[by.latency_p95, fmt(by.latency_p95, (v) => `p95 ${(v / 1000).toFixed(1)}s`)],
+		[by.availability, fmt(by.availability, (v) => `${(v * 100).toFixed(1)}% up`)],
+	];
+	parts.forEach(([b, text], i) => {
+		const span = document.createElement("span");
+		span.className = cls(b);
+		span.textContent = text;
+		span.title = `${b.name}: budget ${b.limit} ${b.unit}`;
+		if (i) el.append(document.createTextNode(" · "));
+		el.append(span);
+	});
+	el.title = `${ops.questions} questions, ${ops.cached} cached, ${ops.failed} failed; click for the full report`;
+}
+
+async function refreshOperations() {
+	try { renderOperations(await api("/api/operations")); } catch (e) { /* header stays as it was */ }
+}
+
+function renderSpan(span, total) {
+	const div = document.createElement("div");
+	div.className = `span ${span.status}`;
+	const bar = document.createElement("span");
+	bar.className = "bar";
+	bar.style.width = `${Math.max(1, (span.duration_ms / total) * 100)}%`;
+	const a = span.attributes;
+	let label = span.name;
+	if (a["gen_ai.request.model"]) label += ` ${a["gen_ai.request.model"]} (${a.purpose || ""}) ${a["gen_ai.usage.input_tokens"]}→${a["gen_ai.usage.output_tokens"]} tok`;
+	else if (a.reranker) label += ` ${a.reranker}, ${a.candidates} candidates`;
+	else if (a.lexical !== undefined) label += ` lexical ${a.lexical} · dense ${a.dense} · fused ${a.fused}`;
+	else if (a.cached) label += ` ${a.cached}`;
+	if (span.error) label += ` — ${span.error}`;
+	div.append(bar, document.createTextNode(` ${span.duration_ms.toFixed(0)} ms  ${label}`));
+	const children = document.createElement("div");
+	children.className = "children";
+	for (const c of span.children) children.append(renderSpan(c, total));
+	div.append(children);
+	return div;
+}
+
+async function refreshTrace() {
+	try {
+		const traces = await api("/api/traces?limit=5");
+		const t = traces.find((x) => x.name === "tutor.ask" || x.name === "tutor.explain");
+		const box = $("trace-tree");
+		box.innerHTML = "";
+		if (!t) { box.textContent = "no trace yet"; return; }
+		box.append(renderSpan(t.root, t.root.duration_ms || 1));
+	} catch (e) { /* the details stay closed */ }
+}
+
 function renderCorpus() {
 	const el = $("corpus");
 	const c = state.corpus;
@@ -376,6 +434,8 @@ async function ask(question) {
 		box.innerHTML = `<div class="meta">${e.message}</div>`;
 	}
 	refreshUsage();
+	refreshOperations();
+	refreshTrace();
 }
 
 function explain(concept, chip) {
@@ -389,7 +449,7 @@ function explain(concept, chip) {
 	const params = new URLSearchParams({ stage: stage.id, concept });
 	if (selectedProvider()) params.set("provider", selectedProvider());
 	const source = new EventSource(`/api/tutor/explain?${params}`);
-	const finish = () => { source.close(); state.explaining = null; chip.classList.remove("active"); refreshUsage(); };
+	const finish = () => { source.close(); state.explaining = null; chip.classList.remove("active"); refreshUsage(); refreshOperations(); refreshTrace(); };
 	source.addEventListener("token", (e) => { box.textContent += JSON.parse(e.data).text; });
 	source.addEventListener("done", finish);
 	source.addEventListener("error", (e) => {
@@ -411,6 +471,10 @@ $("search-form").onsubmit = (e) => {
 };
 
 $("corpus").onclick = ingest;
+$("budgets").onclick = async () => {
+	const ops = await api("/api/operations");
+	logEvent("operations", { payload: { questions: ops.questions, cached: ops.cached, failed: ops.failed, cost_usd: ops.cost_usd, per_question: ops.cost_per_question_usd, availability: ops.availability, latency: ops.latency } });
+};
 
 async function refreshProjects() {
 	state.projects = await api("/api/projects");
@@ -446,7 +510,7 @@ function listen() {
 	const source = new EventSource("/api/events");
 	source.onopen = () => $("status").classList.add("live");
 	source.onerror = () => $("status").classList.remove("live");
-	const types = ["hello", "project.created", "gate.started", "gate.check", "gate.finished", "run.started", "run.node", "run.finished", "tutor.asked", "tutor.answered", "model.usage", "corpus.document", "corpus.ingested", "retrieval.search", "cache.hit"];
+	const types = ["hello", "project.created", "gate.started", "gate.check", "gate.finished", "run.started", "run.node", "run.finished", "tutor.asked", "tutor.answered", "model.usage", "corpus.document", "corpus.ingested", "retrieval.search", "cache.hit", "router.routed", "evals.item", "evals.finished"];
 	for (const type of types) {
 		source.addEventListener(type, (e) => {
 			const data = JSON.parse(e.data);
@@ -472,6 +536,7 @@ function listen() {
 	renderStages();
 	refreshUsage();
 	refreshCorpus();
+	refreshOperations();
 	await refreshProjects();
 	if (state.stages.length) await selectStage(state.stages[0].id);
 	listen();

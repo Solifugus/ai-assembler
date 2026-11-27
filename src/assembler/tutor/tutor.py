@@ -54,7 +54,7 @@ class Citation(BaseModel):
 class TutorDraft(BaseModel):
     """What the model returns; the tutor turns passage numbers into citations."""
 
-    answer: str = Field(description="The answer in plain prose, under 250 words")
+    answer: str = Field(min_length=1, description="The answer in plain prose, under 250 words")
     citations: list[int] = Field(
         default_factory=list,
         description="Numbers of the passages the answer rests on; empty if none apply",
@@ -73,6 +73,11 @@ class TutorAnswer(BaseModel):
     passages: int = Field(default=0, description="How many passages the model was shown")
     cached: Literal["exact", "semantic"] | None = Field(
         default=None, description="Set when the answer came from a cache, not the model"
+    )
+    grounding: list[Passage] = Field(
+        default_factory=list,
+        exclude=True,
+        description="The passages the model read; for the judge, never serialised",
     )
 
 
@@ -250,6 +255,7 @@ class Tutor:
             next_task=draft.next_task if draft.next_task in valid_ids else None,
             confidence=draft.confidence,
             passages=len(passages),
+            grounding=passages,
         )
 
     async def coach(

@@ -14,13 +14,15 @@ from pathlib import Path
 from mcp.server.mcpserver import MCPServer
 
 from assembler import __version__
+from assembler.evals import EvalRun, GateReport
 from assembler.models.ledger import UsageReport
+from assembler.observability import Trace
 from assembler.pipeline.gates import GateResult
 from assembler.pipeline.graph import RunHistory, RunStatus
 from assembler.pipeline.projects import Project, ProjectCreate
 from assembler.pipeline.stages import Stage, StageSummary
 from assembler.retrieval import CorpusStatus, Hit, IngestReport
-from assembler.service import Assembler
+from assembler.service import Assembler, OperationsReport
 from assembler.tutor import TutorAnswer
 
 INSTRUCTIONS = """ai-assembler guides an AI-engineering project through five stages, each with \
@@ -30,7 +32,10 @@ one stage, run_pipeline to run the current gate and open the next stage (it paus
 opened stage; call it again to continue), pipeline_status for where a run stands, \
 ask_tutor for a grounded, typed answer about a stage, and search_corpus for the passages \
 of the lessons, design document and notes that match a query (ingest_corpus re-reads \
-them). The tutor never writes a task's deliverable; the learner does."""
+them). run_evals scores the tutor on the golden set and eval_gate compares the latest \
+run with the thresholds and the baseline; operations reports cost, latency and \
+availability against the budgets and traces shows recent requests span by span. The \
+tutor never writes a task's deliverable; the learner does."""
 
 
 def build_mcp_server(assembler: Assembler, *, own_lifecycle: bool) -> MCPServer:
@@ -116,5 +121,35 @@ def build_mcp_server(assembler: Assembler, *, own_lifecycle: bool) -> MCPServer:
     @server.tool(description="Model usage so far: calls, tokens and cost by model.")
     async def usage() -> UsageReport:
         return assembler.ledger.report()
+
+    @server.tool(
+        description="Run the evaluation suite: every golden question through the tutor "
+        "(cache off), scored by the deterministic, semantic and judge layers, plus the "
+        "retrieval set. Slow. layers: comma-separated subset, default all."
+    )
+    async def run_evals(
+        provider: str | None = None, layers: str | None = None, judge: str | None = None
+    ) -> EvalRun:
+        chosen = [layer.strip() for layer in layers.split(",")] if layers else None
+        return await assembler.evals.run(
+            provider, chosen or ("deterministic", "semantic", "judge", "retrieval"), judge
+        )
+
+    @server.tool(
+        description="The evaluation gate on a run (default: the latest): each metric against "
+        "its threshold and the baseline."
+    )
+    async def eval_gate(run: str | None = None) -> GateReport:
+        return assembler.evals.gate(run)
+
+    @server.tool(
+        description="Cost per question, latency percentiles and availability against the budgets."
+    )
+    async def operations() -> OperationsReport:
+        return assembler.operations()
+
+    @server.tool(description="Recent traces, newest first, each a tree of timed spans.")
+    async def traces(limit: int = 10) -> list[Trace]:
+        return assembler.traces(max(1, min(limit, 200)))
 
     return server

@@ -84,6 +84,24 @@ class Settings(BaseSettings):
     breaker_failures: int = 5
     breaker_reset_seconds: float = 30.0
 
+    # Operations. Traces are always kept in process (the last trace_store_size); an OTLP
+    # endpoint exports them too (Jaeger: http://localhost:4318; Langfuse: its
+    # /api/public/otel URL with otlp_headers "Authorization=Basic ..."). The router is a
+    # provider named `auto` over the two named here. Budgets are what /api/operations
+    # measures against.
+    otlp_endpoint: str | None = None
+    otlp_headers: str | None = None
+    trace_store_size: int = 200
+    router_small: str = "ollama"
+    router_large: str = "claude"
+    router_confidence: float = 0.6  # a structured draft under this is escalated
+    router_long_prompt_tokens: int = 3000  # a stream or completion over this goes large
+    judge_provider: str | None = None  # None: the provider being evaluated judges itself
+    evals_dir: Path = ROOT / "evals"
+    budget_cost_per_question_usd: float = 0.02
+    budget_latency_p95_ms: float = 30000.0
+    budget_availability: float = 0.99
+
 
 def get_settings() -> Settings:
     return Settings()

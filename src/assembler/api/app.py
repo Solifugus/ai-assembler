@@ -11,17 +11,19 @@ from sse_starlette.sse import EventSourceResponse
 
 from assembler import __version__, log
 from assembler.api.events import Event
+from assembler.evals import Calibration, EvalRun, GateReport, RunSummary
 from assembler.mcp import build_mcp_server
 from assembler.models import Provider, ProviderError
 from assembler.models.ledger import UsageReport
 from assembler.models.structured import StructuredFailure
+from assembler.observability import Trace
 from assembler.pipeline.gates import GateResult
 from assembler.pipeline.graph import RunHistory, RunInProgress, RunStatus
 from assembler.pipeline.projects import Project, ProjectCreate
 from assembler.pipeline.stages import Stage, StageSummary
 from assembler.retrieval import CorpusStatus, Hit, IngestReport
 from assembler.safeguards import UpstreamError
-from assembler.service import Assembler, Health, ModelInfo, Readiness
+from assembler.service import Assembler, Health, ModelInfo, OperationsReport, Readiness
 from assembler.settings import Settings, get_settings
 from assembler.tutor import TutorAnswer, TutorQuestion
 
@@ -162,6 +164,48 @@ def create_app(
     @app.get("/api/models", response_model=list[ModelInfo])
     async def list_models() -> list[ModelInfo]:
         return assembler.models()
+
+    @app.get("/api/traces", response_model=list[Trace])
+    async def traces(limit: int = 20) -> list[Trace]:
+        """The most recent traces, newest first, each as a tree of spans."""
+        return assembler.traces(max(1, min(limit, 200)))
+
+    @app.get("/api/operations", response_model=OperationsReport)
+    async def operations() -> OperationsReport:
+        """Cost per question, latency percentiles and availability against the budgets."""
+        return assembler.operations()
+
+    @app.get("/api/evals/runs", response_model=list[RunSummary])
+    async def eval_runs() -> list[RunSummary]:
+        return assembler.evals.runs()
+
+    @app.post("/api/evals/run", response_model=EvalRun)
+    async def eval_run(
+        provider: str | None = None, layers: str | None = None, judge: str | None = None
+    ) -> EvalRun:
+        """Runs the golden set through the tutor (cache off) and scores it. Slow: one model
+        call per item per layer."""
+        chosen = [layer.strip() for layer in layers.split(",")] if layers else None
+        try:
+            return await assembler.evals.run(
+                provider, chosen or ("deterministic", "semantic", "judge", "retrieval"), judge
+            )
+        except (KeyError, ValueError) as e:
+            raise HTTPException(400, str(e)) from None
+
+    @app.get("/api/evals/gate", response_model=GateReport)
+    async def eval_gate(run: str | None = None) -> GateReport:
+        try:
+            return assembler.evals.gate(run)
+        except LookupError as e:
+            raise HTTPException(404, str(e)) from None
+
+    @app.get("/api/evals/calibration", response_model=Calibration)
+    async def eval_calibration(run: str | None = None) -> Calibration:
+        try:
+            return assembler.evals.calibrate(run)
+        except LookupError as e:
+            raise HTTPException(404, str(e)) from None
 
     @app.get("/api/usage", response_model=UsageReport)
     async def usage_report() -> UsageReport:

@@ -107,11 +107,12 @@ providers.
                                  ├── pipeline/   stages (from YAML), project store, gates, LangGraph graph
                                  ├── db.py       connection pool, SQL migrations
                                  ├── tutor/      prompts, structured responses, grounding
-                                 ├── models/     Provider protocol → Claude API | Ollama | vLLM
+                                 ├── models/     Provider protocol → Claude API | Ollama | router (auto)
                                  ├── retrieval/  chunking, ingest, index (memory | Postgres), search, rerank
                                  ├── cache/      Cache protocol → Redis (exact keys, vector sets) | memory
                                  ├── mcp/        MCP server exposing tutor and gate tools
-                                 └── evals/      judges, metrics, gate runner, CI entry point
+                                 ├── evals/      golden sets, three layers, judge calibration, runs, gate
+                                 └── observability.py  tracer, span store → /api/traces | OTLP (Jaeger, Langfuse)
                                         │                 │
                                   Postgres + pgvector    Redis
 ```
@@ -143,7 +144,15 @@ providers.
   Ollama) and validates with Pydantic in every case; `structured()` wraps one attempt
   in a bounded retry that feeds the validation error back to the model and records the
   usage of failed attempts too. Prices live in one table; cost is computed, never
-  guessed, and a model with no known price is logged and costed at zero.
+  guessed, and a model with no known price is logged and costed at zero. The
+  **router** is a third provider, `auto`, that chooses between a small model and a
+  frontier model per call. A structured call goes to the small model first and is
+  escalated when the draft's own confidence falls below a threshold or the small
+  model fails validation; a stream or completion is routed once, on the prompt's
+  length and the purpose, because a stream cannot be taken back. If the escalation
+  itself fails upstream (unfunded, unreachable, breaker open) the small model's
+  answer stands. Every decision is published as `router.routed` with its reason, and
+  the ledger shows which model actually served.
 - **tutor** owns prompts and the typed tutor response (`TutorAnswer`: answer,
   citations, next task, confidence). `ask` is a structured call; `explain` streams
   plain text for one concept; `coach` returns a `Hint` for a failed gate. All three
@@ -196,8 +205,35 @@ providers.
   agents on the same machine, and mounted at `/mcp` (streamable HTTP) on the service.
   Tools call the same service layer the routes call, never HTTP, so one process holds
   one truth and the PWA, the CLI and any agent see the same state.
-- **evals** owns the golden datasets, the three evaluation layers, judge calibration,
-  and the CI entry point that fails the build when a metric drops.
+- **evals** owns the golden datasets under `evals/golden/`, the three evaluation
+  layers, judge calibration, the run record and the gate. A **run** asks the tutor
+  every golden question with the cache off, then scores each answer three ways. The
+  **deterministic** layer checks what code can check: a valid schema, the required
+  phrases present and the forbidden ones absent, a citation to the expected source,
+  the next task a real task, latency under budget. The **semantic** layer scores the
+  answer against the reference answer by embedding cosine, and scores retrieval by
+  whether the expected source appears in the hits. The **judge** layer asks a model,
+  through `structured()`, for two pointwise scores from 0 to 3 with a one-line reason:
+  faithfulness (is every claim supported by the passages the tutor read) and
+  correctness (does the answer say what the reference says). **Calibration** compares
+  the judge's verdicts with the operator's labels for the same answers (`labels.yaml`)
+  and reports agreement, Cohen's kappa, the judge's bias and every disagreement. The
+  **gate** compares a run with `thresholds.yaml` and with the committed baseline run
+  and fails on either. Everything calls the model only through `Provider`, so judge
+  calls are tagged `eval.judge`, costed and traced like any other, and the fake
+  provider runs the whole suite in tests. DeepEval's metric library is reachable
+  through an adapter behind the optional `operations` group.
+- **observability** owns traces. One tracer for the process; the service opens a root
+  span per operation (`tutor.ask`, `tutor.explain`, `corpus.ingest`, `evals.run`), the
+  retriever, the cache and the resilient provider open children, and a model span
+  carries the model, purpose, token counts and cost as attributes. Finished spans go
+  to an in-process ring buffer that `/api/traces` and the PWA read, so a request can
+  be broken into retrieval, rerank, cache and generation with nothing else running,
+  and, when `ASSEMBLER_OTLP_ENDPOINT` is set, to any OTLP collector: Jaeger under
+  compose for a local view, Langfuse for LLM-specific analysis. The **operations
+  report** (`/api/operations`) reads the ledger and the request log and states cost
+  per tutor question, latency percentiles per purpose and availability against the
+  configured budgets, each marked within or over.
 
 ### 5.2 Interfaces between components
 
@@ -219,10 +255,18 @@ Pydantic model in the owning package.
 | `Cache` | cache | `get(key)`, `put(key, value, ttl)`, `semantic_get(scope, vector, threshold)`, `semantic_put(scope, vector, value, ttl)`, `stats()`, `ping()`; Redis and memory implementations; values are JSON |
 | `CircuitBreaker`, `BreakerState` | safeguards | `allow()`, `record_success()`, `record_failure(error)`, `status() -> {name, state: closed \| open \| half_open, failures, opened_at, last_error}` |
 | `ResilientProvider` | models.resilience | a `Provider` wrapping another with a timeout per call and a breaker; raises `UpstreamError` (a `ProviderError`) for transport, HTTP and timeout failures and `CircuitOpenError` while open |
-| `GateResult` | pipeline.gates | `{stage, checks: [{kind, passed, detail}], passed}` |
+| `GateResult` | pipeline.gates | `{stage, checks: [{kind, passed, detail}], passed}`; an `eval_threshold` check reads `metric` from the run file at `suite` and compares it with `min` |
 | `ProjectStore` | pipeline.projects | `list()`, `get(id)`, `create(ProjectCreate)`, `record_gate(project, GateResult)`; async; memory and Postgres implementations |
 | `PipelineState`, `RunStatus` | pipeline.graph | graph state `{project_id, stage_id, gate, hint, passed, iterations, outcome}`; status adds `paused`, `next` nodes and the checkpoint history |
 | `Hint` | tutor | `{summary, steps, task}`: what the coach node returns for a failed gate |
+| `GoldenItem`, `RetrievalItem` | evals.golden | a tutor item is `{id, stage, question, reference, must_mention, must_not_mention, sources, next_task}`; a retrieval item is `{id, query, source, heading}` |
+| `EvalRun`, `ItemResult`, `LayerScore` | evals.suite | a run is `{id, started, provider, model, items: [ItemResult], metrics: {name: value}, cost_usd, seconds}`; an item result holds the answer, the passages it read and one `LayerScore{name, score, passed, detail}` per check |
+| `Judge`, `Verdict` | evals.judge | `judge(question, answer, passages, reference) -> Verdict{faithfulness: 0..3, correctness: 0..3, reason}` through `structured()`, purpose `eval.judge` |
+| `Calibration` | evals.calibration | `{items, agreement, kappa, bias, disagreements}` from judge verdicts and `labels.yaml` |
+| `GateReport` | evals.gate | `{run, checks: [{metric, value, minimum, baseline, passed}], passed}`; thresholds from `thresholds.yaml`, regression against `baseline.json` |
+| `Span`, `Trace` | observability | a span is `{id, parent, name, start, duration_ms, attributes, status}`; a trace is the spans sharing a trace id, as a tree |
+| `RouterProvider` | models.router | a `Provider` named `auto` over a small and a large provider; `route(prompt, purpose) -> (provider, reason)`; cascades `structured` on confidence |
+| `OperationsReport`, `Budget` | service | `{questions, cost_per_question_usd, latency: {purpose: {p50, p95, count}}, availability, budgets: [{name, value, limit, within}]}` |
 
 ### 5.3 Request flows
 
@@ -260,6 +304,34 @@ how many are embedded. `GET /api/search?q=` runs the two-pass search and returns
 hits with the ranks each pass gave them, which is how a chunking or reranking change
 is inspected before it is trusted. All three are MCP tools as well.
 
+**Run the evaluation suite.** `assembler evals run` (or `POST /api/evals/run`) turns
+the cache off, asks the tutor every item in `evals/golden/tutor.yaml` through the
+chosen provider, scores each answer with the three layers, searches every item in
+`retrieval.yaml`, and writes the `EvalRun` to `evals/runs/<id>.json` with its metrics:
+deterministic pass rate, semantic similarity, retrieval hit rate, judge faithfulness
+and correctness, latency p95 and cost per question. `assembler evals gate` compares
+the latest run with the thresholds and with `evals/baseline.json` and exits non-zero
+on a miss or a regression; `assembler evals baseline` promotes a run to be the
+baseline; `assembler evals calibrate` scores the judge against `labels.yaml`. In CI
+the gate runs on every push: the model-free layers (golden-set validity, retrieval
+over the lexical index) run unconditionally, and the model layers run when the
+workflow has a provider to call (an API key secret or an Ollama address variable);
+without one they are reported as skipped, not passed.
+
+**A routed question.** With `provider: auto`, the router sends the structured draft
+to the small model. A draft whose confidence is at or above the threshold is the
+answer; below it, or after a validation failure, the same prompt goes to the large
+model and its draft replaces the small one. Both calls land in the ledger under their
+own models and the decision is published as `router.routed`; if the large model is
+unreachable the small draft stands and the reason says so.
+
+**A trace.** Every operation above runs inside a root span, with children for the
+cache lookups, the lexical and dense passes, the fusion, the reranker and each model
+call, the last carrying tokens and cost. `GET /api/traces` returns the most recent
+traces as trees and the PWA shows the last one under the tutor's answer, which is how
+"why did that take nine seconds" is answered: by reading which span took eight of
+them. With an OTLP endpoint configured the same spans go to Jaeger or Langfuse.
+
 **Run a gate.** `POST /api/projects/{id}/gate`. The gate runner executes each check
 against the target repository, publishing one event per check, and stores the result.
 A passing gate opens the next stage.
@@ -287,9 +359,9 @@ operations are MCP tools.
 | Database | PostgreSQL 17 with pgvector; schema as numbered SQL migrations applied by the service | One store for relational state, full-text search and vectors. A separate vector database would be a second system to run, back up and reason about. Plain SQL rather than an ORM and Alembic because the schema is a handful of tables and the full-text and vector SQL of stage 3 reads better as SQL than through a query builder; the migration runner is forty lines and transactional, which Postgres DDL allows. |
 | Retrieval | Postgres full-text (`tsvector`, `ts_rank_cd`) and pgvector (HNSW, cosine) fused by reciprocal rank; `rank-bm25` for the in-memory index; embeddings from Ollama (`nomic-embed-text`, 768 dimensions); reranking by an LLM through `structured()` or by a `sentence-transformers` cross-encoder | Two signals beat one: lexical search finds the exact identifier, vector search finds the paraphrase, and fusion by rank needs no score calibration between them. Postgres gives both in one query engine with one backup, where a dedicated vector store would be a second system. The Claude API has no embeddings endpoint, so embeddings come from the local runtime, which also keeps ingestion free. The LLM reranker is the default because it needs nothing beyond the providers already running; the cross-encoder is the production answer and costs a torch install, so it is an optional group. |
 | Cache | Redis 8 (`redis-py`): keys with TTL for the exact cache, vector sets (`VADD`, `VSIM`) for the semantic cache | The standard for exact caching with TTLs, and since Redis 8 it answers nearest-vector queries natively, so the semantic cache needs no second system and no brute-force scan. A memory implementation stands in when Redis is down. Breaker state is per replica, in process: a breaker exists to stop one process hammering a failing upstream, and sharing it would make Redis a dependency of the defence against dependencies. |
-| Models | Claude API through the `anthropic` SDK (default `claude-opus-5-5`, server-side fallbacks on); Ollama over HTTP (default `llama3.2:3b`); vLLM later | One frontier provider and one local runtime behind one protocol. The local path teaches quantization and serving; the remote path teaches cost and context budgets. The local default is a non-thinking model that fits the 4 GB GPU whole, because a thinking model with thinking off still leaks reasoning into streamed text and a model that spills out of VRAM runs several times slower. |
-| Evaluation | DeepEval and Ragas | Established frameworks with the three layers built in; a hand-written judge would reinvent their metrics without their calibration tooling. |
-| Observability | Langfuse (self-hosted) with OpenTelemetry | Traces that break a request into retrieval, rerank, tokens and generation, which plain logs cannot. |
+| Models | Claude API through the `anthropic` SDK (default `claude-opus-5-5`, server-side fallbacks on); Ollama over HTTP (default `llama3.2:3b`); a router (`auto`) over the two; vLLM later | One frontier provider and one local runtime behind one protocol. The local path teaches quantization and serving; the remote path teaches cost and context budgets. The local default is a non-thinking model that fits the 4 GB GPU whole, because a thinking model with thinking off still leaks reasoning into streamed text and a model that spills out of VRAM runs several times slower. |
+| Evaluation | The three layers in `assembler.evals` over the `Provider` protocol; DeepEval through an adapter in the optional `operations` group | The layers themselves are a few hundred lines, and writing them over `Provider` means the judge runs on Ollama, on the Claude API or on the fake provider, is tagged and costed like every other call, and appears in the traces. DeepEval brings a library of ready metrics (G-Eval, faithfulness, contextual precision) and is the name on job descriptions, so it is one `uv sync --extra operations` away and its metrics run against the same golden set through the adapter; it is not in the base install because it pulls ninety packages and calls models through its own abstraction. Ragas is the alternative with the same shape and a stronger RAG focus; one adapter is enough to teach the pattern. |
+| Observability | OpenTelemetry SDK with OTLP export; an in-process span store for `/api/traces`; Jaeger all-in-one under `compose --profile tracing`; Langfuse as the OTLP destination for LLM-specific analysis | Traces break a request into retrieval, rerank, cache and generation, which plain logs cannot. OpenTelemetry is the vendor-neutral standard, so the instrumentation is written once and the destination is configuration: the in-process store needs nothing running and is what the PWA shows; Jaeger is one container; Langfuse adds prompt and cost views built for LLM traffic but its self-hosted stack is six services, so it is reached by OTLP rather than vendored. The Langfuse SDK is not a dependency for the same reason. |
 | Containers | `Containerfile` (two stages, `uv` build, non-root, health check) and `compose.yaml` run by podman; `deploy/k8s/` manifests applied with kustomize to a kind cluster | podman is the runtime on the development machine; the files are docker-compatible. kind runs a real Kubernetes in a container, so the manifests, probes and ConfigMap/Secret split are the ones a cluster would take, with nothing to pay for. |
 | CI | GitHub Actions | Lint, tests and the evaluation gate on every push; it is also what hiring managers will open. |
 | Frontend | A progressive web app in plain JavaScript | No framework and no build step. The learning budget belongs to the AI stack, not to a frontend toolchain. White on blue. |
@@ -315,7 +387,7 @@ teaches them begins, so the base install stays small and each addition is delibe
   `ASSEMBLER_STORE=memory` chooses that mode deliberately, which tests do. The chunk
   index follows the store: Postgres when it is up, memory otherwise, and the memory
   index is rebuilt by the ingestion that runs at start.
-- **Corpus.** The lessons and the design document are always ingested;
+- **Corpus.** The lessons, the design document and the README are always ingested;
   `ASSEMBLER_CORPUS_DIRS` adds directories of the user's own notes (markdown and text).
   Ingestion is incremental by content digest and runs at start and on request.
 - **Two ways to pay for a frontier model.** The `claude` provider bills Anthropic API
@@ -339,8 +411,29 @@ teaches them begins, so the base install stays small and each addition is delibe
   stores; `make kind-up deploy` creates a kind cluster, loads the image and applies
   `deploy/k8s/`. Ollama stays on the host in both cases and is reached through the
   container runtime's host alias.
-- **Targets** (from iteration 5): cost per transaction, a latency budget per
-  endpoint, and availability, each measured and shown in the PWA.
+- **Evaluation.** `assembler evals run` writes a run under `evals/runs/` (not
+  committed), `assembler evals gate` checks the latest run against
+  `evals/thresholds.yaml` and `evals/baseline.json` (committed), `assembler evals
+  baseline` promotes a run, and `assembler evals calibrate` scores the judge against
+  the operator's labels. Runs force the cache off so every question reaches the
+  model, and `--provider` makes that provider the process default so the reranker and
+  the coach are evaluated on it too. `.github/workflows/evals.yml` runs the gate on every push; the model layers
+  need a provider the runner can reach, an `ANTHROPIC_API_KEY` secret or an
+  `OLLAMA_URL` variable, and are reported as skipped without one.
+- **Traces.** Always collected in process; the last two hundred are at `/api/traces`.
+  `ASSEMBLER_OTLP_ENDPOINT` (and `ASSEMBLER_OTLP_HEADERS` for Langfuse's basic auth)
+  exports the same spans over OTLP/HTTP; `podman compose --profile tracing up -d`
+  runs Jaeger at `localhost:16686` to receive them.
+- **Routing.** `ASSEMBLER_ROUTER_SMALL` and `ASSEMBLER_ROUTER_LARGE` name the two
+  providers behind `auto`; `ASSEMBLER_ROUTER_CONFIDENCE` is the escalation threshold
+  and `ASSEMBLER_ROUTER_LONG_PROMPT_TOKENS` the length above which a stream goes
+  large. Setting `ASSEMBLER_DEFAULT_PROVIDER=auto` makes routing the default.
+- **Budgets.** `ASSEMBLER_BUDGET_COST_PER_QUESTION_USD`,
+  `ASSEMBLER_BUDGET_LATENCY_P95_MS` and `ASSEMBLER_BUDGET_AVAILABILITY` are the
+  targets; `/api/operations` measures cost per tutor question, latency percentiles
+  per purpose and availability over the process lifetime and marks each budget
+  within or over. The PWA header shows the three. `docs/operations.md` is the
+  runbook: what each number means, where it is measured and what to do when it is over.
 
 ## 8. Iterations
 
@@ -354,7 +447,7 @@ tests for regression, and is the lesson for one stage.
 | 2 | Orchestration | Projects and gate results in Postgres behind a store protocol, SQL migrations, the pipeline as a LangGraph graph with Postgres checkpoints that pauses at each opened stage, a coach hint on a failed gate, MCP server over stdio and HTTP, run view in the PWA | 3 (first half) |
 | 3 | Retrieval | Corpus ingestion with layout-aware and parent-child chunking, a chunk index in memory and in Postgres (full-text and pgvector), two-pass hybrid search with reciprocal rank fusion and a reranker, the tutor grounded on retrieved passages with expanded citations, corpus and search views in the PWA and as MCP tools | 3 (second half) |
 | 4 | Production | Hardened image with the migrations and corpus inside, compose profile that runs it beside the stores, kind cluster config and Kubernetes manifests with probes, Redis exact and semantic caches on the tutor with memory fallback, resilient providers with timeouts and circuit breakers, idempotent project creation, `/ready`, breaker and cache views in `/health` and the PWA | 4 |
-| 5 | Operations | Golden dataset, three evaluation layers, judge calibration, CI gate, traces, model router, cost and latency view | 5 |
+| 5 | Operations | Golden datasets for the tutor and for retrieval, the three evaluation layers over the provider protocol with a DeepEval adapter, judge calibration against labels, run records with a committed baseline and a gate that fails on threshold or regression, the `evals.yml` workflow, the `eval_threshold` gate check, OpenTelemetry traces with an in-process store, `/api/traces` and OTLP export (Jaeger profile), the `auto` router with confidence cascade, `/api/operations` with budgets, trace and budget views in the PWA, `docs/operations.md` | 5 |
 | 6 | Pilot | The assembler guides the lending document compliance service (§9) through all five stages; engineering write-up | all |
 
 ## 9. Pilot project: lending document compliance
@@ -386,11 +479,11 @@ re-deriving them.
 |---|---|---|
 | 2026-11-27 | Pilot is lending document compliance | Public corpus, existing domain research; lease compliance and surplus-funds research were the alternatives |
 | 2026-11-27 | Web PWA with FastAPI and SSE; thin CLI | Matches the PWA convention and the field's FastAPI expectation; a CLI-first start was the alternative |
-| 2026-11-27 | Claude API plus Ollama in early iterations; vLLM in iteration 4 | One frontier, one local; adding OpenAI from the start was deferred |
+| 2026-11-27 | Claude API plus Ollama; vLLM deferred past the pilot | One frontier, one local; adding OpenAI from the start was deferred. Local serving at scale is covered first by a second Ollama machine (an 8 GB GPU) rather than vLLM, because the lesson about quantization and VRAM is the same and the setup is one environment variable |
 | 2026-11-27 | Lessons, tutor, tasks and gates; the user writes the key code | Retention over speed; a generate-and-explain mode was the alternative |
 | 2026-11-27 | Python formatted with 4 spaces by ruff; tabs in JS, HTML, CSS | Python should look like the Python other engineers read; the tab convention holds elsewhere |
 | 2026-11-27 | Postgres and Redis run from `compose.yaml`, with environment variables able to point at the local cluster instead | Avoids installing pgvector into the system cluster |
-| 2026-11-27 | Langfuse self-hosted through compose | Zero cost; the cloud service is a configuration change |
+| 2026-11-27 | Traces are OpenTelemetry, kept in process and shown at `/api/traces`; export is OTLP to Jaeger (compose profile) or Langfuse (its own stack, not vendored) | Zero cost and nothing to run for the default view; Langfuse's self-hosted stack is six services and its SDK is OTel underneath, so OTLP is the one integration that reaches it, Jaeger and anything else |
 | 2026-11-27 | Pilot scope is adverse action notices and consumer credit disclosures first | Smallest slice with a public corpus; other document types later |
 | 2026-11-27 | Default Claude model is `claude-opus-5-5` at `medium` effort, with server-side fallbacks enabled; default local model is `llama3.2:3b` | The current Opus is the reference-quality model and the SDK's recommended default; fallbacks keep a safety refusal from becoming an outage. The local default is non-thinking and fits the GPU; `qwen3:4b` leaked reasoning into streams and spilled out of VRAM |
 | 2026-11-27 | Token counts come from the provider (`count_tokens` on the Claude API); Ollama counts are a labelled estimate | Another vendor's tokenizer (`tiktoken`) miscounts Claude tokens and looks right while doing so |
@@ -403,7 +496,7 @@ re-deriving them.
 | 2026-11-27 | The coach node tolerates provider failure: the gate result stands and the hint is empty | A failed gate is evidence the user needs even when the model is unavailable or unfunded |
 | 2026-11-27 | Chunking is layout-aware by markdown heading with parent (section) and child (paragraph group) chunks; children are matched, parents are read; fenced code and tables stay whole | Headings are the author's own statement of where a topic starts and ends. Fixed-size windows split code in half and cross topics; embedding-similarity "semantic" chunking is a refinement the learner can measure against this baseline, which is the stage task |
 | 2026-11-27 | Lexical search is Postgres full-text (`ts_rank_cd`, terms OR-ed) in the database and BM25 (`rank-bm25`) in memory, fused with the vector pass by reciprocal rank | Postgres full-text is already in the database and ranks well enough for a first pass; a true BM25 extension would be another install. Terms are OR-ed because the first pass is for recall and an AND of a whole question matches nothing. Reciprocal rank fusion needs no calibration between a text score and a cosine, which a weighted sum would |
-| 2026-11-27 | The fusion pool is twenty per signal; the reranker reads the top ten | A 3B local model scored ten passages soundly and returned a near-empty list for twenty; the pool's recall job is done once the lists are fused |
+| 2026-11-27 | The fusion pool is twenty per signal; the reranker reads the top ten, one candidate per parent | A 3B local model scored ten passages soundly and returned a near-empty list for twenty; the pool's recall job is done once the lists are fused. Two children of one section are the same passage twice to a model that reads parents, which the first evaluation run showed: three of six passages were one section |
 | 2026-11-27 | Caching lives in the service layer, not in the tutor or the providers | The cache key is the service's business (provider, model, stage, question); the tutor stays about prompts and the providers about calls. Caching inside a provider would also cache the reranker and the coach, whose inputs change between calls |
 | 2026-11-27 | The semantic cache is a Redis 8 vector set per scope with a cosine threshold of 0.95, the value expiring by TTL and its vector removed lazily on the next hit | Vector sets are native and need no module or second store; 0.95 is a starting point the stage task asks the learner to measure, since a threshold chosen without data is a guess |
 | 2026-11-27 | The circuit breaker is per provider and per process; transport, HTTP and timeout failures trip it, model behaviour does not | A refusal or an invalid structured answer is the model working; counting it would open the breaker on a hard question. Shared breaker state in Redis was the alternative and would make the cache a dependency of the defence |
@@ -417,3 +510,12 @@ re-deriving them.
 | 2026-11-27 | The default reranker is an LLM pointwise scorer through `structured()`; a cross-encoder is available behind the optional `rerank` group | The LLM scorer uses the providers already running and is testable with the fake provider; the cross-encoder is the stronger production tool but pulls torch, which does not belong in the base install |
 | 2026-11-27 | The model cites passage numbers, not headings or quotations; the tutor expands them into citations | A number is checkable: a reference outside the shown passages is dropped, where a copied heading could be invented and look right |
 | 2026-11-27 | The frontier model can be paid for two ways: Anthropic API credits through the `claude` provider, or a Claude Code subscription driving the assembler over MCP | The API path is metered per token and the subscription path is flat; documenting both lets the operator choose by budget rather than discover the difference on an invoice |
+| 2026-11-27 | The three evaluation layers are written over `Provider`; DeepEval is an adapter in the optional `operations` group, Ragas is not a dependency | The judge must run on the providers the assembler already has (and the fake one in tests) and be costed and traced like any call; DeepEval's ninety packages and its own model abstraction do not belong in the base install, but its metric library is the industry name, so it is one extra away |
+| 2026-11-27 | The judge scores faithfulness and correctness pointwise from 0 to 3 with a reason, the same shape as the reranker | Pointwise integer scores are what a small local model returns reliably; pairwise comparison and free-text grades are harder to calibrate and to threshold |
+| 2026-11-27 | Judge calibration is agreement, Cohen's kappa and bias against the operator's own labels in `evals/golden/labels.yaml`, over the items of a named run | Agreement alone flatters a judge that says "pass" to everything; kappa discounts chance and bias shows the direction. The labels are the learner's work: a judge nobody has checked is an opinion with a number |
+| 2026-11-27 | The gate fails on an absolute threshold or on a regression against the committed `evals/baseline.json`; runs under `evals/runs/` are not committed | A threshold catches a bad release; a baseline catches a slow slide that never crosses the threshold. The baseline is promoted deliberately, so a regression cannot become the new normal by accident |
+| 2026-11-27 | In CI the model-free layers always run and the model layers run only when the workflow has a provider to reach, otherwise they are reported as skipped | A gate that silently passes without calling a model is worse than none; a gate that needs a paid key on every push blocks an unfunded repository. Saying "skipped" keeps both honest |
+| 2026-11-27 | The `eval_threshold` gate check reads a metric from a run file rather than running the suite | A gate check must be deterministic and fast; running the suite is the learner's step, reading its result is the assembler's |
+| 2026-11-27 | The router is a provider named `auto` that cascades structured calls on the small model's own confidence and routes streams once by prompt length and purpose; a failed escalation leaves the small answer standing | A cascade needs no trained classifier and uses a signal the draft already carries; a stream cannot be recalled once started; and a router that turns an unfunded frontier model into an error would make routing worse than no routing |
+| 2026-11-27 | Budgets are three settings (cost per question, latency p95, availability) measured over the process lifetime from the ledger and a request log, reported at `/api/operations` | The numbers that matter are per question, not per call, so the service derives them from what it already records rather than adding a metrics store; a process-lifetime window is honest about what one replica can know |
+| 2026-11-27 | Spans are opened by the service, the retriever, the cache and the resilient provider, never by the tutor or the raw providers | The wrapping layers already see every call, so instrumenting them once covers both providers and every future one; the tutor stays about prompts |

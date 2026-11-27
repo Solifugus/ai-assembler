@@ -56,6 +56,8 @@ The tools:
 | `ask_tutor` | A typed, cited answer about a stage |
 | `search_corpus`, `ingest_corpus`, `corpus_status` | The retrieval corpus: lessons, design document, notes |
 | `usage` | Model calls, tokens and cost so far |
+| `run_evals`, `eval_gate` | The golden set through the tutor and the three layers; the gate on a run |
+| `operations`, `traces` | Cost per question, latency and availability against the budgets; recent traces span by span |
 
 The teaching contract holds here as it does everywhere: the tutor explains and hints,
 and the learner writes the task's code. Claude Code itself is not bound by that

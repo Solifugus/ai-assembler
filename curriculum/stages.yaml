@@ -232,3 +232,7 @@ stages:
         path: .github/workflows/evals.yml
       - kind: command
         run: uv run python -m evals.suite --gate
+      - kind: eval_threshold
+        suite: evals/baseline.json
+        metric: judge.faithfulness
+        min: 0.6

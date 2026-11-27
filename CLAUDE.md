@@ -63,6 +63,19 @@ there, never count model behaviour as a failure. New loops get a bound in the sa
 commit; new creating tools must be idempotent. `deploy/k8s/` is validated by
 `tests/test_safeguards.py`; keep the kustomization list complete.
 
+## Operations
+
+Evaluation lives in `src/assembler/evals/` and calls the model only through `Provider`
+(the judge is purpose `eval.judge`); the golden sets, thresholds and the committed
+baseline are under `evals/` and runs under `evals/runs/` are not committed. A new golden
+item needs a reference answer and at least one deterministic check. Spans are opened by
+the service, the retriever and `ResilientProvider` through `observability.Telemetry`,
+never by the tutor or a raw provider; a new operation gets a root span in `service.py`.
+The router (`models/router.py`) is provider `auto` and must never turn a missing large
+model into an error. `/api/operations` derives budgets from the ledger and the request
+log; a new kind of request records itself with `_record_request`. DeepEval is behind
+`uv sync --extra operations` and its test skips without it.
+
 ## Adding a stage, task, or gate check
 
 Edit `curriculum/stages.yaml`. Stages are data, not code. A lesson lives at

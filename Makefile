@@ -1,4 +1,4 @@
-.PHONY: dev test lint fmt up down migrate mcp ingest search image app kind-up kind-load deploy undeploy kind-down secrets
+.PHONY: dev test lint fmt up down migrate mcp ingest search evals evals-gate evals-baseline calibrate tracing image app kind-up kind-load deploy undeploy kind-down secrets
 
 dev:            ## run the service with reload
 	uv run assembler serve --reload
@@ -29,6 +29,21 @@ ingest:         ## read the lessons, design document and notes into the corpus i
 
 search:         ## hybrid search over the corpus: make search Q="rank fusion"
 	uv run assembler search "$(Q)"
+
+evals:          ## run the evaluation suite (cache off): make evals PROVIDER=ollama
+	uv run assembler evals run $(if $(PROVIDER),--provider $(PROVIDER),) $(if $(LAYERS),--layers $(LAYERS),)
+
+evals-gate:     ## the gate on the latest run (or the baseline): thresholds and regression
+	uv run assembler evals gate
+
+evals-baseline: ## promote the latest run to evals/baseline.json
+	uv run assembler evals baseline
+
+calibrate:      ## judge agreement with your labels in evals/golden/labels.yaml
+	uv run assembler evals calibrate
+
+tracing:        ## Jaeger on :16686, receiving traces when ASSEMBLER_OTLP_ENDPOINT=http://localhost:4318
+	podman compose --profile tracing up -d jaeger
 
 image:          ## build the service image with podman
 	podman build --format docker -t localhost/ai-assembler:dev .   # docker format keeps HEALTHCHECK

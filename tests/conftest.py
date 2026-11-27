@@ -58,9 +58,10 @@ stages:
 
 
 @pytest.fixture
-def settings() -> Settings:
+def settings(tmp_path) -> Settings:
     s = get_settings()
     s.store = "memory"
+    s.evals_dir = tmp_path / "evals"  # never the repository's runs and baseline
     s.ingest_on_start = False  # tests ingest explicitly; see test_retrieval.py
     s.embed_provider = "fake"
     s.embedding_dimensions = 64

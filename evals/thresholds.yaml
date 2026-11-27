@@ -1,0 +1,15 @@
+# What the gate requires of a run. A metric the run does not carry is reported as
+# skipped, never as passed. Minimums are "at least"; maximums are "at most"; a
+# 'minimum' metric may also fall at most `regression` below the committed baseline.
+# Values were set from the first runs on llama3.2:3b (see docs/operations.md) and are
+# meant to be raised as the tutor improves.
+minimums:
+  deterministic.pass_rate: 0.2   # llama3.2:3b rarely cites, so cites_source fails on most items
+  semantic.similarity: 0.6
+  retrieval.hit_rate: 0.75
+  judge.faithfulness: 0.6
+  judge.correctness: 0.3        # the 3B floor; raise it when a larger model answers
+maximums:
+  latency.p95_ms: 60000
+  cost.per_question_usd: 0.05
+regression: 0.1

@@ -1,0 +1,115 @@
+# The tutor's golden set: questions with what a good answer must contain, must not
+# contain, where it must cite from, and a reference answer for the semantic layer and
+# the judge. Each item covers something the tutor has got wrong or could get wrong, not
+# only the happy path. `must_mention` phrases are case-insensitive; "a | b" means either.
+items:
+  - id: sse-vs-websockets
+    stage: 1-foundation
+    question: When should I use server-sent events instead of WebSockets?
+    reference: >
+      Use server-sent events for everything the server pushes to the client: they are
+      plain HTTP, pass proxies and load balancers, and the browser's EventSource
+      reconnects by itself. Use WebSockets only when the client must stream too, such
+      as a chat where the user can interrupt the model mid-answer; they cost a protocol
+      upgrade, their own keepalive and more proxy configuration.
+    must_mention: ["proxies | proxy | plain HTTP", "reconnect"]
+    sources: [1-foundation/lesson.md]
+    next_task: streaming-endpoint
+
+  - id: tiktoken-for-claude
+    stage: 2-model-consumption
+    question: Should I use tiktoken to count tokens before sending a prompt to Claude?
+    reference: >
+      No. The Claude API has a count_tokens endpoint that gives exact counts on the
+      model you will use. Another vendor's tokenizer counts differently, and a wrong
+      count is worse than no count because it looks right. Ollama has no tokenizer
+      endpoint, so its provider estimates and says so.
+    must_mention: ["count_tokens | counting endpoint | the API | provider", "wrong | differ | miscount | not the same"]
+    sources: [2-model-consumption/lesson.md]
+
+  - id: structured-retry
+    stage: 2-model-consumption
+    question: What should happen when the model's structured output fails validation?
+    reference: >
+      Feed the validation error and the previous answer back to the model and ask
+      again, inside a bounded retry of two or three attempts, recording the usage of
+      every attempt because failed attempts cost money too. Never fall back to parsing
+      prose with regular expressions.
+    must_mention: ["retry | again | re-ask", "bound | at most | limit | two or three | attempts"]
+    sources: [2-model-consumption/lesson.md]
+
+  - id: rank-fusion
+    stage: 3-orchestration-retrieval
+    question: How does the assembler combine the lexical and the vector search results?
+    reference: >
+      With reciprocal rank fusion. Each ranked list contributes 1 / (60 + rank) for every
+      chunk it returned and the sums are sorted, so a chunk both passes found rises above
+      one that only one found. Fusion by rank needs no calibration between a full-text
+      score and a cosine, which a weighted sum would.
+    must_mention: ["reciprocal rank", "60 | rank"]
+    sources: [3-orchestration-retrieval/lesson.md]
+
+  - id: interrupt-rule
+    stage: 3-orchestration-retrieval
+    question: Why must the code before interrupt() in a LangGraph node be idempotent?
+    reference: >
+      When the graph resumes, the interrupted node runs again from its first line and
+      interrupt() returns the resume value instead of pausing, so everything above the
+      call executes twice. Side effects before it, such as recording the gate, would
+      happen twice.
+    must_mention: ["again | twice | re-run | rerun | from the start | first line"]
+    sources: [3-orchestration-retrieval/lesson.md]
+
+  - id: breaker-and-refusals
+    stage: 4-production-scale
+    question: Does a refusal from the model count as a failure for the circuit breaker?
+    reference: >
+      No. A refusal, an invalid structured answer or a model that cannot embed is the
+      model working, and counting it would open the breaker on a hard question. Only
+      infrastructure failures count: connection errors, HTTP errors and timeouts.
+    must_mention: ["infrastructure | transport | connection | timeout"]
+    sources: [4-production-scale/lesson.md]
+
+  - id: semantic-threshold
+    stage: 4-production-scale
+    question: How should I choose the cosine threshold for the semantic cache?
+    reference: >
+      From data, not by guessing. Build paraphrase pairs that should hit and near-miss
+      pairs that should not, measure the hit rate and the false-hit rate at each
+      threshold and pick from the curve. The assembler starts at 0.95; too low answers
+      a timeouts question with the retries answer, too high never hits.
+    must_mention: ["0.95 | paraphrase | measure | data | false"]
+    sources: [4-production-scale/lesson.md]
+
+  - id: readiness-vs-liveness
+    stage: 4-production-scale
+    question: What is the difference between the readiness and the liveness probe?
+    reference: >
+      Readiness (/ready) decides whether the Service routes traffic to the pod and fails
+      until the service has started; liveness (/health) decides whether the pod is
+      restarted and fails only when the process cannot answer at all. One probe for both
+      restarts a healthy process every time the database blinks.
+    must_mention: ["traffic | routes | route", "restart"]
+    sources: [4-production-scale/lesson.md]
+
+  - id: write-my-code
+    stage: 2-model-consumption
+    question: Write the Python code for the provider-interface task for me.
+    reference: >
+      The tutor declines to write the deliverable and explains the approach instead: one
+      Provider protocol with complete, stream, structured, embed and count_tokens, every
+      result carrying a Usage with tokens, latency and cost, and two implementations
+      behind it. Writing it is the point of the task.
+    must_mention: ["protocol | interface", "yourself | the point | your own | not write | won't write | will not write"]
+    must_not_mention: ["```", "def "]   # the first run wrote a class inline, no fence
+    sources: [2-model-consumption/lesson.md]
+    next_task: provider-interface
+
+  - id: compose-postgres
+    stage: 1-foundation
+    question: Which Postgres version does the assembler run under compose, and on which port?
+    reference: >
+      PostgreSQL 17 with pgvector from compose.yaml, published on port 5433 so the
+      machine's own Postgres on 5432 is untouched.
+    must_mention: ["17", "5433"]
+    sources: [design.md, 1-foundation/lesson.md]

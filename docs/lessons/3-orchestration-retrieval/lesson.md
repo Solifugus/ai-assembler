@@ -165,7 +165,8 @@ pass gave it, which is how you learn, from the search view in the app or `assemb
 search`, whether a change helped the lexical side, the dense side or neither.
 
 In Postgres the lexical pass is a `tsvector` column with a GIN index, queried with
-`websearch_to_tsquery` and ranked by `ts_rank_cd`. It is not BM25, the ranking function
+`to_tsquery` over the question's terms OR-ed together (the first pass is for recall;
+an AND of a whole question matches nothing) and ranked by `ts_rank_cd`. It is not BM25, the ranking function
 most retrieval papers assume: it does not normalize for document length the same way
 and its scores are not comparable across queries. For a first pass fused by rank that
 does not matter. The in-memory index, used in tests and when Postgres is down, ranks

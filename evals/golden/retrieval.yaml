@@ -1,0 +1,43 @@
+# The retrieval golden set: a query and the source (and heading) that must come back in
+# the top hits. `source` is a suffix of the document path; `heading` a substring of the
+# hit's heading path. This layer needs no generation model, so it runs everywhere, CI
+# included.
+items:
+  - id: rrf-constant
+    query: reciprocal rank fusion constant 60
+    source: 3-orchestration-retrieval/lesson.md
+    heading: hybrid-retrieval
+
+  - id: vector-set-commands
+    query: VADD VSIM Redis vector set
+    source: 4-production-scale/lesson.md
+    heading: semantic cache
+
+  - id: interrupt-reruns
+    query: interrupt runs again on resume idempotent node
+    source: 3-orchestration-retrieval/lesson.md
+    heading: Checkpoints
+
+  - id: tokenizer-vendor
+    query: tiktoken tokenizer count_tokens endpoint
+    source: 2-model-consumption/lesson.md
+    heading: Tokens
+
+  - id: eventsource-reconnect
+    query: EventSource reconnects text/event-stream
+    source: 1-foundation/lesson.md
+    heading: Streaming
+
+  - id: breaker-half-open
+    query: half-open trial call cooling period
+    source: 4-production-scale/lesson.md
+    heading: Circuit breakers
+
+  - id: vector-cast-decision
+    query: vectors passed as text cast to vector pgvector adapter
+    source: design.md
+    heading: Decisions
+
+  - id: host-alias
+    query: hostAliases host.containers.internal kind node
+    source: design.md

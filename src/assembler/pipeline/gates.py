@@ -5,6 +5,7 @@ Checks publish progress through an optional callback so the API can stream them.
 """
 
 import asyncio
+import json
 import shlex
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -66,12 +67,38 @@ async def run_check(
         case "command":
             return await _run_command(check, project_root, description)
         case _:
-            return CheckResult(
-                kind=check.kind,
-                description=description,
-                passed=False,
-                detail="eval_threshold checks arrive with iteration 5",
-            )
+            return _eval_threshold(check, project_root, description)
+
+
+def _eval_threshold(check: GateCheck, project_root: Path, description: str) -> CheckResult:
+    """`metric` in the run file at `suite` (an `EvalRun`, or any JSON with a `metrics`
+    object) is at least `min`. Reading a result is deterministic; producing it is the
+    learner's step (`assembler evals run`)."""
+    path = project_root / (check.suite or "")
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return CheckResult(
+            kind=check.kind, description=description, passed=False, detail=f"{path} not found"
+        )
+    except (OSError, ValueError) as e:
+        return CheckResult(kind=check.kind, description=description, passed=False, detail=str(e))
+    metrics = data.get("metrics", data) if isinstance(data, dict) else {}
+    value = metrics.get(check.metric) if isinstance(metrics, dict) else None
+    if not isinstance(value, int | float):
+        return CheckResult(
+            kind=check.kind,
+            description=description,
+            passed=False,
+            detail=f"{check.metric} is not in {path.name}; metrics: {', '.join(sorted(metrics))}",
+        )
+    assert check.min is not None
+    return CheckResult(
+        kind=check.kind,
+        description=description,
+        passed=value >= check.min,
+        detail=f"{check.metric} = {value:.4g} in {path.name} (run {data.get('id', '?')})",
+    )
 
 
 async def _run_command(check: GateCheck, project_root: Path, description: str) -> CheckResult:

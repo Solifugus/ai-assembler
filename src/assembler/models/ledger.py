@@ -41,6 +41,14 @@ class UsageLedger:
         if self._on_record:
             await self._on_record(usage)
 
+    @property
+    def count(self) -> int:
+        return len(self._records)
+
+    def records(self, since: int = 0) -> list[Usage]:
+        """Every usage recorded from index `since` on; the evaluation suite costs a run this way."""
+        return list(self._records[since:])
+
     @staticmethod
     def _add(totals: UsageTotals, u: Usage) -> None:
         totals.calls += 1

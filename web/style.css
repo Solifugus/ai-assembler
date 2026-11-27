@@ -123,6 +123,15 @@ select { font: inherit; background: var(--blue-deep); color: var(--white); borde
 #breakers .open { color: var(--red); font-weight: bold; }
 #breakers .half_open { color: var(--yellow); }
 #tutor-answer .cached { color: var(--green); }
+#budgets .within { color: var(--green); }
+#budgets .over { color: var(--yellow); }
+#trace { margin-top: 10px; font-size: 13px; }
+#trace summary { color: var(--grey); cursor: pointer; }
+#trace-tree { font-family: monospace; white-space: nowrap; overflow-x: auto; padding-top: 6px; }
+#trace-tree .span { margin: 2px 0; }
+#trace-tree .span.error { color: var(--yellow); }
+#trace-tree .bar { display: inline-block; height: 8px; background: var(--green); vertical-align: middle; min-width: 2px; max-width: 40%; opacity: 0.8; }
+#trace-tree .children { margin-left: 18px; border-left: 1px solid var(--grey); padding-left: 6px; }
 #corpus.busy { color: var(--yellow); }
 #tutor-explain { border-top: 1px dashed var(--grey); padding-top: 8px; white-space: pre-wrap; }
 .busy { color: var(--yellow); }
