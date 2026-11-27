@@ -16,7 +16,7 @@ The design document is `docs/design.md`. Read it first.
 ## Run it
 
 ```sh
-podman compose up -d       # Postgres (pgvector) on 5433 and Redis; needs podman-compose
+podman compose up -d       # Postgres (pgvector) on 5433 and Redis 8 on 6379; needs podman-compose
 uv sync                    # Python 3.12 virtualenv with the base dependencies
 uv run assembler stages    # list the five stages from curriculum/stages.yaml
 uv run assembler serve     # http://localhost:8000  (PWA, API, SSE events, tutor, MCP)
@@ -65,6 +65,34 @@ ollama pull nomic-embed-text            # the embedding model, once
 
 The app has the same search under the tutor, and the header shows the corpus size.
 
+## Caches and safeguards
+
+Tutor answers and explanations are cached in Redis: exactly, by provider, model, stage
+and question, and semantically, by the question's embedding in a Redis 8 vector set
+above a cosine threshold. A hit is marked on the answer and counted in `/health`. Redis
+down means a memory cache; `ASSEMBLER_CACHE=off` disables caching.
+
+Every provider sits behind a timeout and a circuit breaker. A run of transport, HTTP or
+timeout failures opens the breaker; calls then fail at once with 503 until a cooling
+period passes and one trial call succeeds. `/health` shows each breaker's state, and
+`/ready` is the readiness probe. Creating a project for a root that already has one
+returns that project.
+
+## Containers and Kubernetes
+
+```sh
+make image                              # build localhost/ai-assembler:dev with podman
+podman compose --profile app up -d      # run it beside the stores on :8000
+make kind-up kind-load deploy           # a kind cluster, the image loaded, deploy/k8s applied
+```
+
+The image is two stages (uv build, slim runtime), runs as a non-root user, carries the
+migrations and corpus, and declares a health check. The Kubernetes manifests are plain
+YAML with a kustomization: Deployment with readiness and liveness probes, Service,
+ConfigMap, Secret placeholders, Postgres StatefulSet, Redis Deployment. kind and kubectl
+are needed for the last line (`https://kind.sigs.k8s.io`); the manifests are validated by
+the tests without them.
+
 ## Models
 
 The tutor needs a model provider. Two are built in and selectable in the app:
@@ -86,6 +114,7 @@ docs/claude-code.md  driving the assembler from Claude Code over MCP
 docs/lessons/        one folder per stage; the lesson is also the tutor's corpus
 curriculum/          stages, tasks and gate checks as data (stages.yaml)
 migrations/          numbered SQL files; applied in order on start
+deploy/              kind cluster config and Kubernetes manifests (kustomize)
 src/assembler/       the service: api, pipeline, models, tutor, retrieval, cache, mcp, evals
 web/                 the progressive web app (no framework)
 evals/golden/        golden datasets for the evaluation gate

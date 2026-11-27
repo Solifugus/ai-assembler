@@ -1,5 +1,9 @@
-# Backing stores for iterations 2 and 4. Run with `podman compose up -d`
-# (needs podman-compose or docker-compose installed as the provider).
+# The stores, and (with --profile app) the service itself from the Containerfile.
+#   podman compose up -d                   Postgres (pgvector) and Redis for local development
+#   podman compose --profile app up -d     the same plus the assembler image on :8000
+# Needs podman-compose (or docker-compose) as the compose provider. Ollama stays on the
+# host; the container reaches it through host.containers.internal (podman) or
+# host.docker.internal (docker).
 services:
   postgres:
     image: docker.io/pgvector/pgvector:pg17
@@ -18,10 +22,35 @@ services:
       retries: 10
 
   redis:
-    image: docker.io/library/redis:7-alpine
+    image: docker.io/library/redis:8-alpine   # 8: vector sets for the semantic cache
     ports:
       - "6379:6379"
     command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  assembler:
+    profiles: [app]
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: localhost/ai-assembler:dev
+    ports:
+      - "8000:8000"
+    environment:
+      ASSEMBLER_DATABASE_URL: postgresql://assembler:assembler@postgres:5432/assembler
+      ASSEMBLER_REDIS_URL: redis://redis:6379/0
+      ASSEMBLER_OLLAMA_URL: http://host.containers.internal:11434
+      ASSEMBLER_DEFAULT_PROVIDER: ${ASSEMBLER_DEFAULT_PROVIDER:-ollama}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
 volumes:
   pgdata:

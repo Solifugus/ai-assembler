@@ -10,6 +10,7 @@ hints; it does not write a task's deliverable. See docs/design.md §5.1 and §5.
 """
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -70,6 +71,9 @@ class TutorAnswer(BaseModel):
     next_task: str | None = None
     confidence: float
     passages: int = Field(default=0, description="How many passages the model was shown")
+    cached: Literal["exact", "semantic"] | None = Field(
+        default=None, description="Set when the answer came from a cache, not the model"
+    )
 
 
 class Hint(BaseModel):
@@ -167,10 +171,12 @@ class Tutor:
             for i, p in enumerate(parents, start=1)
         ]
 
-    async def ground(self, stage: Stage, query: str) -> list[Passage]:
+    async def ground(
+        self, stage: Stage, query: str, vector: list[float] | None = None
+    ) -> list[Passage]:
         if self.retriever is not None:
             try:
-                hits = await self.retriever.search(query, k=self._k)
+                hits = await self.retriever.search(query, k=self._k, vector=vector)
             except Exception as e:  # noqa: BLE001 — retrieval failing must not block an answer
                 logger.error("retrieval failed, grounding on the lesson: %s", e)
                 hits = []
@@ -219,8 +225,14 @@ class Tutor:
 
     # ---- calls ---------------------------------------------------------------------
 
-    async def ask(self, stage: Stage, question: str, provider: str | None = None) -> TutorAnswer:
-        passages = await self.ground(stage, question)
+    async def ask(
+        self,
+        stage: Stage,
+        question: str,
+        provider: str | None = None,
+        vector: list[float] | None = None,
+    ) -> TutorAnswer:
+        passages = await self.ground(stage, question, vector)
         result = await structured(
             self.provider(provider),
             question,

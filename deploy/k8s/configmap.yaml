@@ -1,0 +1,15 @@
+# Configuration that is not secret: endpoints and switches. Secrets live in secret.yaml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: assembler-config
+data:
+  ASSEMBLER_HOST: "0.0.0.0"
+  ASSEMBLER_PORT: "8000"
+  ASSEMBLER_DATABASE_URL: postgresql://assembler:assembler@postgres:5432/assembler
+  ASSEMBLER_REDIS_URL: redis://redis:6379/0
+  ASSEMBLER_DEFAULT_PROVIDER: ollama
+  # Ollama runs on the host; kind nodes reach it through the host gateway alias below,
+  # which the Deployment adds as a hostAlias. Change it for a remote Ollama machine.
+  ASSEMBLER_OLLAMA_URL: http://ollama-host:11434
+  ASSEMBLER_INGEST_ON_START: "true"

@@ -4,7 +4,7 @@ import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from sse_starlette.sse import EventSourceResponse
@@ -20,7 +20,8 @@ from assembler.pipeline.graph import RunHistory, RunInProgress, RunStatus
 from assembler.pipeline.projects import Project, ProjectCreate
 from assembler.pipeline.stages import Stage, StageSummary
 from assembler.retrieval import CorpusStatus, Hit, IngestReport
-from assembler.service import Assembler, Health, ModelInfo
+from assembler.safeguards import UpstreamError
+from assembler.service import Assembler, Health, ModelInfo, Readiness
 from assembler.settings import Settings, get_settings
 from assembler.tutor import TutorAnswer, TutorQuestion
 
@@ -77,7 +78,17 @@ def create_app(
 
     @app.get("/health", response_model=Health)
     async def health() -> Health:
+        """Liveness, plus what the process is running on and how its defences stand."""
+        await assembler.refresh_cache_stats()
         return assembler.health()
+
+    @app.get("/ready", response_model=Readiness)
+    async def ready(response: Response) -> Readiness:
+        """Readiness for an orchestrator: 503 until the service has started."""
+        readiness = assembler.readiness()
+        if not readiness.ready:
+            response.status_code = 503
+        return readiness
 
     @app.get("/api/stages", response_model=list[StageSummary])
     async def list_stages() -> list[StageSummary]:
@@ -168,6 +179,9 @@ def create_app(
             raise HTTPException(
                 502, f"the model did not produce a valid answer in {e.attempts} attempts"
             ) from None
+        except UpstreamError as e:
+            logger.error("tutor upstream unavailable: %s", e)
+            raise HTTPException(503, str(e)) from None
         except ProviderError as e:
             logger.error("tutor provider error: %s", e)
             raise HTTPException(502, str(e)) from None
@@ -185,7 +199,7 @@ def create_app(
 
         async def stream():
             try:
-                async for text in assembler.tutor.explain(found, concept, provider):
+                async for text in assembler.explain(found, concept, provider):
                     if await request.is_disconnected():
                         break
                     yield {"event": "token", "data": json.dumps({"text": text})}

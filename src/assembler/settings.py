@@ -57,6 +57,15 @@ class Settings(BaseSettings):
     retrieval_k: int = 6  # passages the tutor reads
     ingest_on_start: bool = True
 
+    # Caches and safeguards. Redis holds the exact and semantic caches; unreachable Redis
+    # falls back to a memory cache, `off` disables caching (evaluation runs want that).
+    cache: Literal["redis", "memory", "off"] = "redis"
+    cache_ttl_seconds: int = 86400
+    semantic_threshold: float = 0.95  # cosine similarity for a semantic cache hit
+    provider_timeout_seconds: float = 120.0
+    breaker_failures: int = 5
+    breaker_reset_seconds: float = 30.0
+
 
 def get_settings() -> Settings:
     return Settings()

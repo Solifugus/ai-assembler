@@ -170,6 +170,26 @@ function renderUsage(report) {
 	$("usage").textContent = `${t.calls} calls · ${tokens.toLocaleString()} tok · $${t.cost_usd.toFixed(4)}`;
 }
 
+function renderHealth(health) {
+	$("version").textContent = `v${health.version}`;
+	$("store").textContent = `${health.store} store`;
+	const c = health.cache;
+	$("cache").textContent = c ? `${c.cache} cache · ${c.exact_hits + c.semantic_hits} hits / ${c.misses} misses` : "cache off";
+	const b = $("breakers");
+	b.innerHTML = "";
+	for (const [name, state] of Object.entries(health.providers || {})) {
+		const span = document.createElement("span");
+		span.className = state.state;
+		span.textContent = `${name}: ${state.state.replace("_", "-")}`;
+		span.title = state.last_error || "no failures";
+		b.append(span, document.createTextNode(" "));
+	}
+}
+
+async function refreshHealth() {
+	try { renderHealth(await api("/health")); } catch (e) { /* header stays as it was */ }
+}
+
 function renderCorpus() {
 	const el = $("corpus");
 	const c = state.corpus;
@@ -315,6 +335,7 @@ async function runGate() {
 
 async function refreshUsage() {
 	try { renderUsage(await api("/api/usage")); } catch (e) { /* header stays as it was */ }
+	refreshHealth();
 }
 
 function selectedProvider() {
@@ -344,6 +365,12 @@ async function ask(question) {
 		const meta = document.createElement("div");
 		meta.className = "meta";
 		meta.textContent = `confidence ${(a.confidence * 100).toFixed(0)}% · ${a.passages} passages read` + (a.next_task ? ` · next task: ${a.next_task}` : "");
+		if (a.cached) {
+			const tag = document.createElement("span");
+			tag.className = "cached";
+			tag.textContent = ` · ${a.cached} cache hit, no model call`;
+			meta.append(tag);
+		}
 		box.append(meta);
 	} catch (e) {
 		box.innerHTML = `<div class="meta">${e.message}</div>`;
@@ -419,7 +446,7 @@ function listen() {
 	const source = new EventSource("/api/events");
 	source.onopen = () => $("status").classList.add("live");
 	source.onerror = () => $("status").classList.remove("live");
-	const types = ["hello", "project.created", "gate.started", "gate.check", "gate.finished", "run.started", "run.node", "run.finished", "tutor.asked", "tutor.answered", "model.usage", "corpus.document", "corpus.ingested", "retrieval.search"];
+	const types = ["hello", "project.created", "gate.started", "gate.check", "gate.finished", "run.started", "run.node", "run.finished", "tutor.asked", "tutor.answered", "model.usage", "corpus.document", "corpus.ingested", "retrieval.search", "cache.hit"];
 	for (const type of types) {
 		source.addEventListener(type, (e) => {
 			const data = JSON.parse(e.data);
@@ -438,9 +465,7 @@ function listen() {
 // ---- start --------------------------------------------------------------------
 
 (async function start() {
-	const health = await api("/health");
-	$("version").textContent = `v${health.version}`;
-	$("store").textContent = `${health.store} store`;
+	renderHealth(await api("/health"));
 	state.stages = await api("/api/stages");
 	state.models = await api("/api/models");
 	renderModels();

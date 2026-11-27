@@ -151,7 +151,8 @@ def test_corpus_endpoints_and_grounded_tutor(settings, tmp_path):
     settings.default_provider = "fake"
     settings.corpus_dirs = [tmp_path]
     (tmp_path / "notes.md").write_text(
-        "# My notes\n\n## Why SSE\n\nSSE reconnects itself; that is why the assembler uses it.\n"
+        "# My notes\n\n## Kitchen notebook on SSE\n\nMy kitchen notebook says: SSE reconnects "
+        "itself; that is why the assembler uses it.\n"
     )
     with TestClient(create_app(settings, providers={"fake": fake})) as client:
         assert client.get("/api/corpus").json()["documents"] == 0
@@ -163,14 +164,17 @@ def test_corpus_endpoints_and_grounded_tutor(settings, tmp_path):
         assert client.get("/health").json()["corpus"]["documents"] == status["documents"]
 
         hits = client.get(
-            "/api/search", params={"q": "why does the assembler use SSE", "k": 3}
+            "/api/search", params={"q": "what does my kitchen notebook say about SSE", "k": 3}
         ).json()
         assert hits and hits[0]["source"].endswith("notes.md")
         assert client.get("/api/search", params={"q": " "}).status_code == 400
 
         body = client.post(
             "/api/tutor/ask",
-            json={"stage": "1-foundation", "question": "why does the assembler use SSE"},
+            json={
+                "stage": "1-foundation",
+                "question": "what does my kitchen notebook say about SSE",
+            },
         ).json()
         assert body["passages"] == settings.retrieval_k
         assert body["citations"][0]["ref"] == 1

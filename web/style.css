@@ -120,6 +120,9 @@ select { font: inherit; background: var(--blue-deep); color: var(--white); borde
 #search-hits .hit .ranks { color: var(--yellow); }
 #search-hits .hit p { margin: 4px 0 0; color: var(--grey); }
 #corpus { cursor: pointer; }
+#breakers .open { color: var(--red); font-weight: bold; }
+#breakers .half_open { color: var(--yellow); }
+#tutor-answer .cached { color: var(--green); }
 #corpus.busy { color: var(--yellow); }
 #tutor-explain { border-top: 1px dashed var(--grey); padding-top: 8px; white-space: pre-wrap; }
 .busy { color: var(--yellow); }

@@ -1,0 +1,11 @@
+# A one-node kind cluster that maps the assembler's NodePort to localhost:8000.
+#   kind create cluster --name assembler --config deploy/kind.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: assembler
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 8000
+        protocol: TCP

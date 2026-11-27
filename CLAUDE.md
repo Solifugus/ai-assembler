@@ -52,6 +52,17 @@ pgvector extension lives. Changing the embedding model is a new migration (the v
 column has a fixed dimension). `docs/claude-code.md` explains the two ways to pay for
 a frontier model; keep it in step with the providers.
 
+## Caches and safeguards
+
+Caching is in `service.py` (`ask`, `explain`), never in the tutor or a provider; the
+`Cache` protocol (`cache/`) has Redis 8 (vector sets) and memory implementations and
+tests use memory (`settings.cache = "memory"`; `tests/test_cache.py` builds its own
+Redis cache under a test prefix). Every provider is wrapped in
+`models/resilience.py:ResilientProvider` by the service: add infrastructure error types
+there, never count model behaviour as a failure. New loops get a bound in the same
+commit; new creating tools must be idempotent. `deploy/k8s/` is validated by
+`tests/test_safeguards.py`; keep the kustomization list complete.
+
 ## Adding a stage, task, or gate check
 
 Edit `curriculum/stages.yaml`. Stages are data, not code. A lesson lives at

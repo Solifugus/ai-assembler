@@ -17,9 +17,11 @@ from pydantic import BaseModel
 
 from assembler import __version__, log
 from assembler.api.events import Event, EventBus
+from assembler.cache import Cache, CacheStats, MemoryCache, RedisCache, cache_key
 from assembler.db import Database
 from assembler.models import Provider, Usage, build_providers
 from assembler.models.ledger import UsageLedger
+from assembler.models.resilience import ResilientProvider
 from assembler.pipeline.gates import CheckResult, GateResult, run_gate
 from assembler.pipeline.graph import PipelineRunner
 from assembler.pipeline.projects import (
@@ -44,6 +46,7 @@ from assembler.retrieval import (
     PostgresIndex,
     Reranker,
 )
+from assembler.safeguards import BreakerState, CircuitBreaker
 from assembler.settings import ROOT, Settings
 from assembler.tutor import Tutor, TutorAnswer
 
@@ -57,7 +60,15 @@ class Health(BaseModel):
     subscribers: int
     store: str
     corpus: CorpusStatus | None = None
+    cache: CacheStats | None = None
+    providers: dict[str, BreakerState] = {}
     started: datetime | None
+
+
+class Readiness(BaseModel):
+    ready: bool
+    store: str
+    cache: str
 
 
 class ModelInfo(BaseModel):
@@ -72,7 +83,20 @@ class Assembler:
         self.curriculum: Curriculum = load_curriculum(settings.curriculum)
         self.bus = EventBus()
         self.ledger = UsageLedger(self._on_usage)
-        self.providers = providers if providers is not None else build_providers(settings)
+        raw = providers if providers is not None else build_providers(settings)
+        # Every provider sits behind a timeout and its own circuit breaker.
+        self.breakers = {
+            name: CircuitBreaker(
+                name,
+                failure_threshold=settings.breaker_failures,
+                reset_seconds=settings.breaker_reset_seconds,
+            )
+            for name in raw
+        }
+        self.providers: dict[str, Provider] = {
+            name: ResilientProvider(p, self.breakers[name], settings.provider_timeout_seconds)
+            for name, p in raw.items()
+        }
         self.default_provider = (
             settings.default_provider
             if settings.default_provider in self.providers
@@ -92,10 +116,13 @@ class Assembler:
         self.store_kind = "memory"
         self.runner: PipelineRunner | None = None
         self.index: ChunkIndex = MemoryIndex()
+        self.cache: Cache | None = None if settings.cache == "off" else MemoryCache()
+        self.cache_kind = settings.cache if settings.cache == "off" else "memory"
         self.retriever: HybridRetriever | None = None
         self.ingester: Ingester | None = None
         self._ingest_task: asyncio.Task | None = None
         self._corpus: CorpusStatus | None = None
+        self._cache_stats: CacheStats | None = None
         self.started: datetime | None = None
 
     # ---- retrieval wiring ----------------------------------------------------------
@@ -159,6 +186,18 @@ class Assembler:
         )
         if self.db is not None:
             self.index = PostgresIndex(self.db)
+        if self.settings.cache == "redis":
+            redis_cache = RedisCache(self.settings.redis_url)
+            try:
+                usable = await redis_cache.ping() and await redis_cache.supports_vectors()
+            except Exception as e:  # noqa: BLE001 — any Redis failure means: cache in memory
+                logger.error("redis unavailable, caching in memory: %s", e)
+                usable = False
+            if usable:
+                self.cache, self.cache_kind = redis_cache, "redis"
+            else:
+                logger.error("redis unusable (down, or older than 8), caching in memory")
+                await redis_cache.close()
         embedder = self.embedder()
         self.retriever = HybridRetriever(
             self.index,
@@ -191,6 +230,9 @@ class Assembler:
     async def stop(self) -> None:
         if self._ingest_task is not None and not self._ingest_task.done():
             self._ingest_task.cancel()
+        if isinstance(self.cache, RedisCache):
+            await self.cache.close()
+            self.cache, self.cache_kind = MemoryCache(), "memory"
         if self.db is not None:
             await self.db.close()
             self.db = None
@@ -222,7 +264,18 @@ class Assembler:
             subscribers=self.bus.subscriber_count,
             store=self.store_kind,
             corpus=self._corpus,
+            cache=self._cache_stats,
+            providers={name: b.status() for name, b in self.breakers.items()},
             started=self.started,
+        )
+
+    async def refresh_cache_stats(self) -> CacheStats | None:
+        self._cache_stats = await self.cache.stats() if self.cache is not None else None
+        return self._cache_stats
+
+    def readiness(self) -> Readiness:
+        return Readiness(
+            ready=self.started is not None, store=self.store_kind, cache=self.cache_kind
         )
 
     async def corpus(self) -> CorpusStatus:
@@ -253,8 +306,12 @@ class Assembler:
     # ---- operations ----------------------------------------------------------------
 
     async def create_project(self, data: ProjectCreate) -> Project:
+        """Idempotent: a root that already has a project returns that project."""
         if not await asyncio.to_thread(Path(data.root).is_dir):
             raise ValueError(f"{data.root} is not a directory")
+        existing = await self.store.by_root(data.root)
+        if existing is not None:
+            return existing
         project = await self.store.create(data)
         await self.publish("project.created", project=project.id, payload={"name": project.name})
         return project
@@ -292,11 +349,57 @@ class Assembler:
         assert self.retriever is not None, "start() first"
         return await self.retriever.search(query, k=k)
 
+    # ---- the tutor, cached -----------------------------------------------------------
+
+    def _scope(self, kind: str, stage: Stage, provider: Provider) -> str:
+        return cache_key(kind, provider.name, provider.model, stage.id)
+
+    async def _cache_hit(self, kind: str, stage: Stage, payload: dict[str, Any]) -> None:
+        await self.publish("cache.hit", stage=stage.id, payload={"kind": kind, **payload})
+        await self.refresh_cache_stats()
+
     async def ask(self, stage: Stage, question: str, provider: str | None) -> TutorAnswer:
-        self.tutor.provider(provider)  # KeyError for an unknown provider, before any event
+        chosen = self.tutor.provider(provider)  # KeyError for an unknown provider, first
         await self.publish("tutor.asked", stage=stage.id, payload={"question": question})
-        answer = await self.tutor.ask(stage, question, provider)
+        scope = self._scope("ask", stage, chosen)
+        exact = cache_key(scope, question.strip().lower())
+        vector: list[float] | None = None
+        if self.cache is not None:
+            if (hit := await self.cache.get(exact)) is not None:
+                await self._cache_hit("exact", stage, {"purpose": "tutor.ask"})
+                return TutorAnswer(**{**hit, "cached": "exact"})
+            if self.retriever is not None:
+                vector = await self.retriever.embed_query(question)
+            if vector is not None:
+                hit = await self.cache.semantic_get(scope, vector, self.settings.semantic_threshold)
+                if hit is not None:
+                    await self._cache_hit("semantic", stage, {"purpose": "tutor.ask"})
+                    return TutorAnswer(**{**hit, "cached": "semantic"})
+        answer = await self.tutor.ask(stage, question, provider, vector=vector)
+        if self.cache is not None:
+            value = answer.model_dump(mode="json")
+            await self.cache.put(exact, value, self.settings.cache_ttl_seconds)
+            if vector is not None:
+                await self.cache.semantic_put(scope, vector, value, self.settings.cache_ttl_seconds)
+            await self.refresh_cache_stats()
         await self.publish(
             "tutor.answered", stage=stage.id, payload={"confidence": answer.confidence}
         )
         return answer
+
+    async def explain(self, stage: Stage, concept: str, provider: str | None):
+        """Streams an explanation; an exact cache hit replays the stored text."""
+        chosen = self.tutor.provider(provider)
+        key = cache_key(self._scope("explain", stage, chosen), concept.strip().lower())
+        if self.cache is not None and (hit := await self.cache.get(key)) is not None:
+            await self._cache_hit("exact", stage, {"purpose": "tutor.explain"})
+            for word in hit.split(" "):
+                yield word + " "
+            return
+        parts: list[str] = []
+        async for text in self.tutor.explain(stage, concept, provider):
+            parts.append(text)
+            yield text
+        if self.cache is not None:
+            await self.cache.put(key, "".join(parts).strip(), self.settings.cache_ttl_seconds)
+            await self.refresh_cache_stats()

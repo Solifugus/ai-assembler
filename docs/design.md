@@ -109,7 +109,7 @@ providers.
                                  ├── tutor/      prompts, structured responses, grounding
                                  ├── models/     Provider protocol → Claude API | Ollama | vLLM
                                  ├── retrieval/  chunking, ingest, index (memory | Postgres), search, rerank
-                                 ├── cache/      Redis, semantic cache
+                                 ├── cache/      Cache protocol → Redis (exact keys, vector sets) | memory
                                  ├── mcp/        MCP server exposing tutor and gate tools
                                  └── evals/      judges, metrics, gate runner, CI entry point
                                         │                 │
@@ -172,8 +172,25 @@ providers.
   database. The `Reranker` protocol has three implementations: none (fusion order),
   an LLM pointwise scorer through `structured()`, and a cross-encoder behind the
   optional `rerank` dependency group.
-- **cache** owns Redis: exact-match response cache, then semantic cache keyed on
-  query embeddings with a similarity threshold.
+- **cache** owns the response caches behind one `Cache` protocol, with a Redis
+  implementation and a memory one. The **exact** cache keys a tutor answer or
+  explanation on provider, model, stage and the question text. The **semantic** cache
+  keys on the question's embedding: a Redis vector set per scope (provider, model,
+  stage) answers "nearest cached question", and a hit counts only above a cosine
+  threshold. Values expire by TTL; a vector whose value has expired is removed when it
+  is next found. The service checks exact, then semantic, then calls the model and
+  writes both; a hit is published as `cache.hit` and marked on the answer. The
+  question's embedding is computed once and shared with the retriever's dense pass.
+- **safeguards** owns the defences every outbound call sits behind. A
+  `ResilientProvider` wraps each provider: every call has a timeout, transport and
+  HTTP failures become one `UpstreamError`, and a `CircuitBreaker` per provider opens
+  after a run of failures, rejects calls at once while open, and lets one trial call
+  through after a cooling period. Model behaviour (a refusal, an invalid structured
+  answer) is not an infrastructure failure and does not trip the breaker. Every loop has
+  a bound: the graph's recursion limit, the structured retry count, the ingestion
+  batch, the reranker's candidate count. Tools are idempotent: creating a project for a
+  root that already has one returns that project; running the pipeline again resumes.
+  `/health` reports every breaker's state and the cache's hit counts.
 - **mcp** exposes stages, lessons, projects, gates, the pipeline run and the tutor as
   MCP tools from one `MCPServer`, served over stdio (`assembler mcp`) for editors and
   agents on the same machine, and mounted at `/mcp` (streamable HTTP) on the service.
@@ -199,7 +216,9 @@ Pydantic model in the owning package.
 | `Reranker` | retrieval.rerank | `rerank(query, candidates, k) -> list[(candidate index, score)]`; none, LLM and cross-encoder implementations |
 | `Document`, `Chunk` | retrieval.chunking | a document is `{id, path, title, digest}`; a chunk is `{id, document_id, parent_id, heading, position, text}` and is a parent when `parent_id` is null |
 | `IngestReport`, `CorpusStatus` | retrieval.ingest | what one ingestion did (`documents`, `unchanged`, `removed`, `chunks`, `embedded`, `errors`) and what the index holds |
-| `Cache` | cache | `get(key) -> Response \| None`, `put(key, response, ttl)`, `semantic_get(embedding) -> Response \| None` |
+| `Cache` | cache | `get(key)`, `put(key, value, ttl)`, `semantic_get(scope, vector, threshold)`, `semantic_put(scope, vector, value, ttl)`, `stats()`, `ping()`; Redis and memory implementations; values are JSON |
+| `CircuitBreaker`, `BreakerState` | safeguards | `allow()`, `record_success()`, `record_failure(error)`, `status() -> {name, state: closed \| open \| half_open, failures, opened_at, last_error}` |
+| `ResilientProvider` | models.resilience | a `Provider` wrapping another with a timeout per call and a breaker; raises `UpstreamError` (a `ProviderError`) for transport, HTTP and timeout failures and `CircuitOpenError` while open |
 | `GateResult` | pipeline.gates | `{stage, checks: [{kind, passed, detail}], passed}` |
 | `ProjectStore` | pipeline.projects | `list()`, `get(id)`, `create(ProjectCreate)`, `record_gate(project, GateResult)`; async; memory and Postgres implementations |
 | `PipelineState`, `RunStatus` | pipeline.graph | graph state `{project_id, stage_id, gate, hint, passed, iterations, outcome}`; status adds `paused`, `next` nodes and the checkpoint history |
@@ -218,6 +237,21 @@ expands the numbers into citations and returns the `TutorAnswer`. `GET
 /api/tutor/explain?stage&concept` streams a plain-text explanation of one concept as
 SSE tokens, grounded the same way. Every call lands in the ledger (`GET /api/usage`)
 and on the event stream as `model.usage`.
+
+**A cached answer.** Before the tutor is asked, the service hashes provider, model,
+stage and question into an exact key and looks it up; on a miss it embeds the question
+once, asks the semantic cache for the nearest cached question in the same scope, and
+accepts it above the threshold. Either hit returns the stored `TutorAnswer` marked
+`cached` and publishes `cache.hit`, with no model call. On a miss the embedding goes on
+to the retriever's dense pass, the model answers, and both caches are written with a
+TTL. Explanations are cached exactly and replayed as a stream.
+
+**A provider fails.** Each call passes through `ResilientProvider`: a timeout bounds
+it, a transport or HTTP error becomes `UpstreamError`, and the provider's breaker
+counts it. After the threshold the breaker opens and every call fails at once with
+`CircuitOpenError` until the cooling period passes, when one trial call is let through;
+success closes the breaker, failure reopens it. The route answers 503 with the
+breaker's state, `/health` shows it, and the coach and reranker degrade as before.
 
 **Ingest and search.** `POST /api/corpus/ingest` walks the corpus, skips unchanged
 documents, chunks and embeds the rest and returns an `IngestReport`; the service also
@@ -252,11 +286,11 @@ operations are MCP tools.
 | Agent surface | MCP, official Python SDK (`MCPServer`), stdio and streamable HTTP | The open protocol agents and IDEs speak; the same tools serve the PWA and any agent. Stdio for a local editor, HTTP for anything remote. |
 | Database | PostgreSQL 17 with pgvector; schema as numbered SQL migrations applied by the service | One store for relational state, full-text search and vectors. A separate vector database would be a second system to run, back up and reason about. Plain SQL rather than an ORM and Alembic because the schema is a handful of tables and the full-text and vector SQL of stage 3 reads better as SQL than through a query builder; the migration runner is forty lines and transactional, which Postgres DDL allows. |
 | Retrieval | Postgres full-text (`tsvector`, `ts_rank_cd`) and pgvector (HNSW, cosine) fused by reciprocal rank; `rank-bm25` for the in-memory index; embeddings from Ollama (`nomic-embed-text`, 768 dimensions); reranking by an LLM through `structured()` or by a `sentence-transformers` cross-encoder | Two signals beat one: lexical search finds the exact identifier, vector search finds the paraphrase, and fusion by rank needs no score calibration between them. Postgres gives both in one query engine with one backup, where a dedicated vector store would be a second system. The Claude API has no embeddings endpoint, so embeddings come from the local runtime, which also keeps ingestion free. The LLM reranker is the default because it needs nothing beyond the providers already running; the cross-encoder is the production answer and costs a torch install, so it is an optional group. |
-| Cache | Redis | The standard for exact and semantic caching with TTLs; also the shared store for rate limits and circuit-breaker state. |
+| Cache | Redis 8 (`redis-py`): keys with TTL for the exact cache, vector sets (`VADD`, `VSIM`) for the semantic cache | The standard for exact caching with TTLs, and since Redis 8 it answers nearest-vector queries natively, so the semantic cache needs no second system and no brute-force scan. A memory implementation stands in when Redis is down. Breaker state is per replica, in process: a breaker exists to stop one process hammering a failing upstream, and sharing it would make Redis a dependency of the defence against dependencies. |
 | Models | Claude API through the `anthropic` SDK (default `claude-opus-5-5`, server-side fallbacks on); Ollama over HTTP (default `llama3.2:3b`); vLLM later | One frontier provider and one local runtime behind one protocol. The local path teaches quantization and serving; the remote path teaches cost and context budgets. The local default is a non-thinking model that fits the 4 GB GPU whole, because a thinking model with thinking off still leaks reasoning into streamed text and a model that spills out of VRAM runs several times slower. |
 | Evaluation | DeepEval and Ragas | Established frameworks with the three layers built in; a hand-written judge would reinvent their metrics without their calibration tooling. |
 | Observability | Langfuse (self-hosted) with OpenTelemetry | Traces that break a request into retrieval, rerank, tokens and generation, which plain logs cannot. |
-| Containers | `Containerfile` and `compose.yaml` run by podman; kind for Kubernetes | podman is the runtime on the development machine; the files are docker-compatible. |
+| Containers | `Containerfile` (two stages, `uv` build, non-root, health check) and `compose.yaml` run by podman; `deploy/k8s/` manifests applied with kustomize to a kind cluster | podman is the runtime on the development machine; the files are docker-compatible. kind runs a real Kubernetes in a container, so the manifests, probes and ConfigMap/Secret split are the ones a cluster would take, with nothing to pay for. |
 | CI | GitHub Actions | Lint, tests and the evaluation gate on every push; it is also what hiring managers will open. |
 | Frontend | A progressive web app in plain JavaScript | No framework and no build step. The learning budget belongs to the AI stack, not to a frontend toolchain. White on blue. |
 | Formatting | ruff with 4-space Python; tabs in JavaScript, HTML and CSS | Python code that other engineers will read should look like the Python they read. |
@@ -291,9 +325,20 @@ teaches them begins, so the base install stays small and each addition is delibe
   Code as the agent, connected to the assembler over MCP (`docs/claude-code.md`), while
   the tutor and the embeddings run on Ollama. Both paths are supported; `/api/usage`
   shows what the API path costs.
-- **Safeguards** (from iteration 4): every outbound call has a timeout; providers sit
-  behind a circuit breaker; every loop has a hard iteration limit; every tool is
-  idempotent or carries an idempotency key.
+- **Safeguards.** Every outbound call has a timeout (`ASSEMBLER_PROVIDER_TIMEOUT_SECONDS`
+  for models, five seconds for the pool, a fixed limit for gate commands); every
+  provider sits behind a circuit breaker (`ASSEMBLER_BREAKER_FAILURES` failures open it
+  for `ASSEMBLER_BREAKER_RESET_SECONDS`); every loop has a hard limit; every tool is
+  idempotent. `/health` shows breaker states and cache counts; `/ready` answers 200 once
+  the service has started and is what the Kubernetes readiness probe calls.
+- **Caches.** The service expects Redis at `ASSEMBLER_REDIS_URL`. If it is unreachable
+  it logs the error and runs on the memory cache, like the store. `ASSEMBLER_CACHE=off`
+  disables caching, which the evaluation runs of stage 5 need so that every question
+  reaches the model.
+- **Deployment.** `podman compose --profile app up -d` runs the image beside the
+  stores; `make kind-up deploy` creates a kind cluster, loads the image and applies
+  `deploy/k8s/`. Ollama stays on the host in both cases and is reached through the
+  container runtime's host alias.
 - **Targets** (from iteration 5): cost per transaction, a latency budget per
   endpoint, and availability, each measured and shown in the PWA.
 
@@ -308,7 +353,7 @@ tests for regression, and is the lesson for one stage.
 | 1 | Model consumption | `Provider` protocol with Claude and Ollama, usage ledger with cost, structured outputs with validation retry, the tutor answering with a typed response and streaming concept explanations, provider and usage views in the PWA | 2 |
 | 2 | Orchestration | Projects and gate results in Postgres behind a store protocol, SQL migrations, the pipeline as a LangGraph graph with Postgres checkpoints that pauses at each opened stage, a coach hint on a failed gate, MCP server over stdio and HTTP, run view in the PWA | 3 (first half) |
 | 3 | Retrieval | Corpus ingestion with layout-aware and parent-child chunking, a chunk index in memory and in Postgres (full-text and pgvector), two-pass hybrid search with reciprocal rank fusion and a reranker, the tutor grounded on retrieved passages with expanded citations, corpus and search views in the PWA and as MCP tools | 3 (second half) |
-| 4 | Production | Image, compose, kind manifests, Redis exact and semantic cache, timeouts, circuit breaker, iteration limits, idempotent tools | 4 |
+| 4 | Production | Hardened image with the migrations and corpus inside, compose profile that runs it beside the stores, kind cluster config and Kubernetes manifests with probes, Redis exact and semantic caches on the tutor with memory fallback, resilient providers with timeouts and circuit breakers, idempotent project creation, `/ready`, breaker and cache views in `/health` and the PWA | 4 |
 | 5 | Operations | Golden dataset, three evaluation layers, judge calibration, CI gate, traces, model router, cost and latency view | 5 |
 | 6 | Pilot | The assembler guides the lending document compliance service (§9) through all five stages; engineering write-up | all |
 
@@ -359,6 +404,11 @@ re-deriving them.
 | 2026-11-27 | Chunking is layout-aware by markdown heading with parent (section) and child (paragraph group) chunks; children are matched, parents are read; fenced code and tables stay whole | Headings are the author's own statement of where a topic starts and ends. Fixed-size windows split code in half and cross topics; embedding-similarity "semantic" chunking is a refinement the learner can measure against this baseline, which is the stage task |
 | 2026-11-27 | Lexical search is Postgres full-text (`ts_rank_cd`, terms OR-ed) in the database and BM25 (`rank-bm25`) in memory, fused with the vector pass by reciprocal rank | Postgres full-text is already in the database and ranks well enough for a first pass; a true BM25 extension would be another install. Terms are OR-ed because the first pass is for recall and an AND of a whole question matches nothing. Reciprocal rank fusion needs no calibration between a text score and a cosine, which a weighted sum would |
 | 2026-11-27 | The fusion pool is twenty per signal; the reranker reads the top ten | A 3B local model scored ten passages soundly and returned a near-empty list for twenty; the pool's recall job is done once the lists are fused |
+| 2026-11-27 | Caching lives in the service layer, not in the tutor or the providers | The cache key is the service's business (provider, model, stage, question); the tutor stays about prompts and the providers about calls. Caching inside a provider would also cache the reranker and the coach, whose inputs change between calls |
+| 2026-11-27 | The semantic cache is a Redis 8 vector set per scope with a cosine threshold of 0.95, the value expiring by TTL and its vector removed lazily on the next hit | Vector sets are native and need no module or second store; 0.95 is a starting point the stage task asks the learner to measure, since a threshold chosen without data is a guess |
+| 2026-11-27 | The circuit breaker is per provider and per process; transport, HTTP and timeout failures trip it, model behaviour does not | A refusal or an invalid structured answer is the model working; counting it would open the breaker on a hard question. Shared breaker state in Redis was the alternative and would make the cache a dependency of the defence |
+| 2026-11-27 | Creating a project for a root that already has one returns that project | Idempotency for the one creating tool; an MCP client that retries must not make duplicates |
+| 2026-11-27 | Kubernetes manifests are plain YAML under `deploy/k8s/` with a kustomization, run on kind | The manifests are the lesson; Helm would hide them behind templates for a single-instance app |
 | 2026-11-27 | Embeddings come from Ollama (`nomic-embed-text`, 768 dimensions), the dimension is fixed in the migration, and a document whose embedding fails is still indexed for lexical search | The Claude API has no embeddings endpoint; a different embedding model is a new migration because an index column has one dimension; lexical-only is a degraded answer, no answer is a failure |
 | 2026-11-27 | Vectors are passed to Postgres as text cast to `vector`; the `pgvector` Python adapter is not used | The adapter registers the `vector` type at connection time and so cannot be installed on a pool that opens before the migration that creates the extension; the cast costs nothing and keeps the pool generic |
 | 2026-11-27 | The default reranker is an LLM pointwise scorer through `structured()`; a cross-encoder is available behind the optional `rerank` group | The LLM scorer uses the providers already running and is testable with the fake provider; the cross-encoder is the stronger production tool but pulls torch, which does not belong in the base install |

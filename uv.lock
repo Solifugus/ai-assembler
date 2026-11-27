@@ -23,6 +23,7 @@ dependencies = [
     { name = "pydantic-settings" },
     { name = "pyyaml" },
     { name = "rank-bm25" },
+    { name = "redis" },
     { name = "sse-starlette" },
     { name = "typer" },
     { name = "uvicorn", extra = ["standard"] },
@@ -34,9 +35,6 @@ operations = [
     { name = "langfuse" },
     { name = "opentelemetry-sdk" },
     { name = "ragas" },
-]
-production = [
-    { name = "redis" },
 ]
 rerank = [
     { name = "sentence-transformers" },
@@ -67,7 +65,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "ragas", marker = "extra == 'operations'", specifier = ">=0.2" },
     { name = "rank-bm25", specifier = ">=0.2.2" },
-    { name = "redis", marker = "extra == 'production'", specifier = ">=5.0" },
+    { name = "redis", specifier = ">=8.2.0" },
     { name = "sentence-transformers", marker = "extra == 'rerank'", specifier = ">=3.0" },
     { name = "sse-starlette", specifier = ">=2.1" },
     { name = "typer", specifier = ">=0.12" },

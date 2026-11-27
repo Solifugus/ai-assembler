@@ -66,6 +66,7 @@ def advanced_stage(curriculum: Curriculum, project: Project, result: GateResult)
 class ProjectStore(Protocol):
     async def list(self) -> list[Project]: ...
     async def get(self, project_id: str) -> Project | None: ...
+    async def by_root(self, root: Path) -> Project | None: ...
     async def create(self, data: ProjectCreate) -> Project: ...
     async def record_gate(self, project: Project, result: GateResult) -> Project: ...
 
@@ -80,6 +81,9 @@ class MemoryProjectStore:
 
     async def get(self, project_id: str) -> Project | None:
         return self._projects.get(project_id)
+
+    async def by_root(self, root: Path) -> Project | None:
+        return next((p for p in self._projects.values() if p.root == root), None)
 
     async def create(self, data: ProjectCreate) -> Project:
         project = new_project(data, self._curriculum)
@@ -141,6 +145,13 @@ class PostgresProjectStore:
                 return None
             gates = await self._gates(conn, [project_id])
         return self._project(row, gates[project_id])
+
+    async def by_root(self, root: Path) -> Project | None:
+        async with self._db.connection() as conn:
+            row = await (
+                await conn.execute("SELECT id FROM projects WHERE root = %s", (str(root),))
+            ).fetchone()
+        return await self.get(row["id"]) if row else None
 
     async def create(self, data: ProjectCreate) -> Project:
         project = new_project(data, self._curriculum)

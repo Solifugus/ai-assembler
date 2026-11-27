@@ -65,6 +65,7 @@ def settings() -> Settings:
     s.embed_provider = "fake"
     s.embedding_dimensions = 64
     s.reranker = "none"
+    s.cache = "memory"  # never the shared Redis; tests that want Redis build their own cache
     return s
 
 

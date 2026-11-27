@@ -38,7 +38,9 @@ class Hit(BaseModel):
 
 
 class Retriever(Protocol):
-    async def search(self, query: str, k: int = 6) -> list[Hit]: ...
+    async def search(
+        self, query: str, k: int = 6, *, vector: list[float] | None = None
+    ) -> list[Hit]: ...
 
 
 def fuse(*rankings: list[Scored], k: int = RRF_K) -> dict[str, tuple[float, list[int | None]]]:
@@ -76,7 +78,8 @@ class HybridRetriever:
         self._rerank = rerank_candidates
         self._publish = publish
 
-    async def _embed_query(self, query: str) -> list[float] | None:
+    async def embed_query(self, query: str) -> list[float] | None:
+        """The query's embedding, or None when there is no embedder or it failed."""
         if self.embedder is None:
             return None
         try:
@@ -87,11 +90,17 @@ class HybridRetriever:
         await self._ledger.record(usage)
         return vectors[0]
 
-    async def search(self, query: str, k: int = 6) -> list[Hit]:
+    async def search(
+        self, query: str, k: int = 6, *, vector: list[float] | None = None
+    ) -> list[Hit]:
+        """`vector` is the query's embedding when the caller already has it (the cache does)."""
         n = max(self._candidates, k)
-        vector, lexical = await asyncio.gather(
-            self._embed_query(query), self.index.lexical(query, n)
-        )
+        if vector is None:
+            vector, lexical = await asyncio.gather(
+                self.embed_query(query), self.index.lexical(query, n)
+            )
+        else:
+            lexical = await self.index.lexical(query, n)
         dense = await self.index.dense(vector, n) if vector is not None else []
         fused = fuse(lexical, dense)
         # The reranker reads fewer than the fusion pool: a small model scores ten passages
