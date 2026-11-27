@@ -1,0 +1,262 @@
+# ai-assembler — Design
+
+## 1. Purpose
+
+ai-assembler is an application that guides an AI-engineering project through the
+pipeline professionals use, and teaches the tools of that pipeline as the project
+moves through it. It exists because the gap between a strong software engineer and a
+working AI engineer is not general ability; it is a specific toolkit and a specific
+set of habits for constraining, orchestrating, evaluating and scaling non-deterministic
+models. The assembler makes those habits the path of least resistance.
+
+It is built with the stack it teaches. Building the assembler is the first course;
+using it to build a domain service is the second.
+
+## 2. Who it is for and what success looks like
+
+The user is one experienced software engineer who already understands AI concepts and
+has written AI code, but not with the tools employers in the field expect. Success is:
+
+- A project moves through all five stages with every gate green.
+- The user can explain, from memory, why each tool is used and what it replaces.
+- The portfolio project that comes out of the pipeline is a domain-specific service
+  with a typed API, MCP tools, a CI evaluation gate over a golden dataset, and an
+  engineering write-up with latency, cost per thousand requests, failure modes found,
+  and trade-offs made.
+
+The assembler is not a chat wrapper. The tutor is one component among several, and
+the gates, not the conversation, decide progress.
+
+## 3. The pipeline
+
+A **project** is a target repository plus its state in the assembler. Every project
+moves through the same five stages in order. Each stage is defined as data in
+`curriculum/stages.yaml`: a lesson, a list of tasks, and a gate.
+
+| # | Stage | What it teaches | Gate, in short |
+|---|---|---|---|
+| 1 | Foundation | Python and async, API architecture, SSE and WebSockets, relational databases | Service runs; typed API; streaming endpoint; schema under migration; tests in CI |
+| 2 | Model consumption | Tokenization, pricing and context budgets, lost-in-the-middle, temperature and top-p, remote and local models (Ollama, vLLM, quantization), structured outputs through constrained decoding into Pydantic schemas, LLMOps basics | Every model call goes through one provider interface, returns a validated schema, and records tokens and cost |
+| 3 | Orchestration and retrieval | Multi-step workflows as graphs (LangGraph), MCP, RAG with layout-aware and semantic chunking, parent-child chunks, two-pass hybrid retrieval with reranking on Postgres and pgvector | Workflow is a checkpointed graph; tools exposed over MCP; retrieval measured on a labelled set |
+| 4 | Production scale | Containers, Kubernetes, Redis and semantic caching, strict timeouts, circuit breakers for upstream providers, hard iteration limits, idempotent tools | Image builds; runs under compose and kind; cache hit rate measured; failure injection passes |
+| 5 | Operations | Three evaluation layers (deterministic, semantic score, LLM-as-judge), judge calibration against human labels, CI evaluation gate, distributed tracing, model routing, cost and latency budgets | Eval suite runs in CI and blocks regressions; traces break a request into retrieval, rerank, tokens and generation; routing policy and SLA documented |
+
+The ordering follows dependency, not difficulty. A gate cannot be evaluated (stage 5)
+until there is something to trace (stage 4) that orchestrates calls (stage 3) through
+a provider layer (stage 2) inside a sound service (stage 1).
+
+### 3.1 Stage definition
+
+```yaml
+- id: 2-model-consumption
+  title: Model consumption
+  summary: one paragraph
+  lesson: docs/lessons/2-model-consumption/lesson.md
+  concepts: [tokenization, context-budget, lost-in-the-middle, ...]
+  tasks:
+    - id: provider-interface
+      title: Put every model call behind one Provider protocol
+      teaches: [provider-abstraction]
+      deliverable: src/<project>/models/provider.py
+  gate:
+    - kind: path_exists
+      path: src/<project>/models/provider.py
+    - kind: command
+      run: uv run pytest tests/models
+    - kind: eval_threshold          # from stage 5 onward
+      suite: evals/golden/tutor.yaml
+      metric: faithfulness
+      min: 0.85
+```
+
+A task names what the user builds and which concepts it exercises. A gate is a list
+of checks the assembler runs against the target project; every check kind is
+deterministic so that a gate result is reproducible. Check kinds in iteration 0 are
+`path_exists` and `command`; `eval_threshold` arrives with stage 5.
+
+## 4. Teaching model
+
+Four instruments, used together, each with a distinct job:
+
+- **Lesson.** Authored markdown, one per stage, written to be read in one sitting. It
+  explains the concepts and the tools as comparisons against the alternatives a team
+  could choose, so the reader learns judgement rather than recipes. Lessons are also
+  the tutor's retrieval corpus, which keeps the tutor consistent with the text.
+- **Tutor.** An LLM behind the provider interface, answering questions about the
+  current stage with a typed response (answer, cited lesson passages, suggested next
+  task). It is grounded by retrieval over the lessons and the user's own notes, and it
+  refuses to write the deliverable of a task; it explains, reviews and hints.
+- **Tasks.** Concrete things the user builds in the target project. The assembler
+  scaffolds the file and test skeletons; the user writes the code. This division is
+  the point: retention comes from writing the key code oneself.
+- **Gate.** Automated checks that decide whether a stage is complete. Gates are honest
+  in a way a tutor cannot be, because they run the code.
+
+The assembler does not complete tasks for the user. The alternative, where a model
+generates the project and explains it, produces a project faster and an engineer
+slower.
+
+## 5. Architecture
+
+One Python service, one progressive web app, two backing stores, and the model
+providers.
+
+```
+ browser (PWA) ──HTTP/SSE/WS──▶ FastAPI service
+                                 ├── api/        routes, event stream, static files
+                                 ├── pipeline/   stages (from YAML), projects, gates, LangGraph graph
+                                 ├── tutor/      prompts, structured responses, grounding
+                                 ├── models/     Provider protocol → Claude API | Ollama | vLLM
+                                 ├── retrieval/  chunking, embeddings, hybrid search, rerank
+                                 ├── cache/      Redis, semantic cache
+                                 ├── mcp/        MCP server exposing tutor and gate tools
+                                 └── evals/      judges, metrics, gate runner, CI entry point
+                                        │                 │
+                                  Postgres + pgvector    Redis
+```
+
+### 5.1 Components and their responsibilities
+
+- **api** owns HTTP. Routes are thin: validate with Pydantic, call a pipeline or tutor
+  function, return a model. The event stream is one SSE endpoint that every component
+  publishes to through an in-process event bus, so the browser sees gate progress,
+  tutor tokens and ingestion progress on one connection. WebSockets are used only
+  where the browser must send a stream (tutor chat); SSE covers everything else because
+  it survives proxies and reconnects for free.
+- **pipeline** owns the state machine. Stages come from YAML; projects and their
+  stage status live in Postgres (from iteration 2). The guided workflow is a LangGraph
+  graph with checkpoints so a run can resume, be inspected, and be replayed.
+- **models** owns every model call. One `Provider` protocol (`complete`, `stream`,
+  `structured`, `embed`) with Claude and Ollama implementations; every call records
+  model, tokens in and out, latency and cost. Structured output uses the provider's
+  constrained decoding where it exists and validates with Pydantic in every case, with
+  a bounded retry that feeds validation errors back to the model.
+- **tutor** owns prompts and the typed tutor response. It never talks to a provider
+  directly; it asks `models` and `retrieval`.
+- **retrieval** owns ingestion and search: layout-aware chunking of markdown by
+  heading, parent-child chunks (small for matching, parent for context), hybrid
+  BM25 plus pgvector search, then a reranking pass.
+- **cache** owns Redis: exact-match response cache, then semantic cache keyed on
+  query embeddings with a similarity threshold.
+- **mcp** exposes tutor, gate and retrieval operations as MCP tools so any agent, not
+  only the PWA, can drive the assembler.
+- **evals** owns the golden datasets, the three evaluation layers, judge calibration,
+  and the CI entry point that fails the build when a metric drops.
+
+### 5.2 Interfaces between components
+
+These are the contracts tests are written against. Each is a Python protocol or
+Pydantic model in the owning package.
+
+| Interface | Owner | Shape |
+|---|---|---|
+| `Stage`, `Task`, `GateCheck` | pipeline | Pydantic models loaded from `curriculum/stages.yaml` |
+| `Event` | api.events | `{type, stage, project, payload, time}`; published on an asyncio bus, delivered as SSE |
+| `Provider` | models | `complete(prompt) -> Completion`, `stream(prompt) -> AsyncIterator[str]`, `structured(prompt, schema: type[T]) -> T`, `embed(texts) -> list[Vector]`; every result carries `Usage` |
+| `TutorAnswer` | tutor | `{answer, citations: [LessonPassage], next_task: Task \| None, confidence}` |
+| `Retriever` | retrieval | `search(query, k) -> list[Hit]` where a hit carries chunk, parent, score and source |
+| `Cache` | cache | `get(key) -> Response \| None`, `put(key, response, ttl)`, `semantic_get(embedding) -> Response \| None` |
+| `GateResult` | pipeline.gates | `{stage, checks: [{kind, passed, detail}], passed}` |
+
+### 5.3 Request flows
+
+**Open the app.** The PWA loads, calls `GET /api/stages` and `GET /api/projects`,
+and opens `GET /api/events`. From then on the page updates from events.
+
+**Ask the tutor.** `POST /api/tutor/ask` with `{project, stage, question}`. The
+tutor retrieves grounding passages, asks the provider for a `TutorAnswer`, and the
+tokens stream to the browser as events while the final typed answer is returned.
+
+**Run a gate.** `POST /api/projects/{id}/gate`. The gate runner executes each check
+against the target repository, publishing one event per check, and stores the result.
+A passing gate opens the next stage.
+
+## 6. Stack
+
+| Concern | Choice | Why this rather than the alternative |
+|---|---|---|
+| Language | Python 3.12 managed by `uv` | Python is where the AI tooling is. 3.12 rather than the newest interpreter because inference and evaluation libraries lag a release or two. `uv` rather than pip and venv by hand because it pins the interpreter and locks dependencies in one tool. |
+| Web framework | FastAPI | The field's default. Its request models are Pydantic, so the API and the structured-output schemas share one type system. |
+| Streaming | SSE (`sse-starlette`) for server-to-client, WebSocket for the tutor chat | SSE is plain HTTP: it passes proxies, reconnects itself and needs no client library. WebSockets only where the client streams too. |
+| Schemas | Pydantic v2 | One validation layer for HTTP bodies, YAML curriculum and model outputs. |
+| Workflow | LangGraph | Checkpointed, inspectable graphs rather than hand-rolled loops, so a multi-step run can resume and be replayed. |
+| Agent surface | MCP, official Python SDK | The open protocol agents and IDEs speak; the same tools serve the PWA and any agent. |
+| Database | PostgreSQL 17 with pgvector | One store for relational state, full-text search and vectors. A separate vector database would be a second system to run, back up and reason about. |
+| Cache | Redis | The standard for exact and semantic caching with TTLs; also the shared store for rate limits and circuit-breaker state. |
+| Models | Claude API through the `anthropic` SDK; Ollama over HTTP; vLLM later | One frontier provider and one local runtime behind one protocol. The local path teaches quantization and serving; the remote path teaches cost and context budgets. |
+| Evaluation | DeepEval and Ragas | Established frameworks with the three layers built in; a hand-written judge would reinvent their metrics without their calibration tooling. |
+| Observability | Langfuse (self-hosted) with OpenTelemetry | Traces that break a request into retrieval, rerank, tokens and generation, which plain logs cannot. |
+| Containers | `Containerfile` and `compose.yaml` run by podman; kind for Kubernetes | podman is the runtime on the development machine; the files are docker-compatible. |
+| CI | GitHub Actions | Lint, tests and the evaluation gate on every push; it is also what hiring managers will open. |
+| Frontend | A progressive web app in plain JavaScript | No framework and no build step. The learning budget belongs to the AI stack, not to a frontend toolchain. White on blue. |
+| Formatting | ruff with 4-space Python; tabs in JavaScript, HTML and CSS | Python code that other engineers will read should look like the Python they read. |
+
+**Dependency policy.** Few dependencies is the rule everywhere except the tools
+above, because those tools are the curriculum. Each stage's dependencies are an
+optional group in `pyproject.toml` and are installed only when the iteration that
+teaches them begins, so the base install stays small and each addition is deliberate.
+
+## 7. Operating the assembler
+
+- **Configuration** is YAML in `curriculum/` for content and environment variables
+  (through `pydantic-settings`) for secrets and endpoints. There is no secret in any
+  file under version control.
+- **Logging** lines begin with the time, then a short description, then the details.
+  Errors are collected and logged; the service continues unless the error makes the
+  operation meaningless.
+- **Safeguards** (from iteration 4): every outbound call has a timeout; providers sit
+  behind a circuit breaker; every loop has a hard iteration limit; every tool is
+  idempotent or carries an idempotency key.
+- **Targets** (from iteration 5): cost per transaction, a latency budget per
+  endpoint, and availability, each measured and shown in the PWA.
+
+## 8. Iterations
+
+Each iteration begins by revising this document, builds a working whole, keeps its
+tests for regression, and is the lesson for one stage.
+
+| # | Name | Delivers | Lesson |
+|---|---|---|---|
+| 0 | Runnable skeleton | Repo layout, stages from YAML, API with health, stages and SSE, PWA listing stages and the first lesson, compose for Postgres and Redis, tests, CI | 1 Foundation (draft) |
+| 1 | Model consumption | `Provider` protocol with Claude and Ollama, usage and cost recording, structured outputs with validation retry, the tutor answering with a typed response | 2 |
+| 2 | Orchestration | Projects and stage state in Postgres, the pipeline as a LangGraph graph with checkpoints, gate runner, MCP server | 3 (first half) |
+| 3 | Retrieval | Lesson and notes ingestion with layout-aware and parent-child chunking, hybrid search with reranking, tutor grounded with citations | 3 (second half) |
+| 4 | Production | Image, compose, kind manifests, Redis exact and semantic cache, timeouts, circuit breaker, iteration limits, idempotent tools | 4 |
+| 5 | Operations | Golden dataset, three evaluation layers, judge calibration, CI gate, traces, model router, cost and latency view | 5 |
+| 6 | Pilot | The assembler guides the lending document compliance service (§9) through all five stages; engineering write-up | all |
+
+## 9. Pilot project: lending document compliance
+
+The first project the assembler guides is a narrow domain service: **loan documents
+in, compliance findings and remediation out.** Scope for the first pass is adverse
+action notices and consumer credit disclosures checked against Regulation B
+(12 CFR 1002, notably §1002.9 on specific reasons and §1002.12 on retention) and
+Regulation Z (12 CFR 1026). The regulation text is public, versioned and well
+structured, which makes it a sound retrieval corpus and a fair golden dataset.
+
+The service: ingest a document, extract its fields into a typed schema, retrieve the
+governing passages with hybrid search, judge each requirement with a structured
+finding (requirement, status, evidence, citation), propose remediation text, and
+expose the whole thing as a typed API and as MCP tools. Its golden dataset is a set
+of synthetic notices with known defects. Its write-up reports latency, cost per
+thousand documents, failure modes, and trade-offs.
+
+It is chosen over a chat wrapper because it solves one concrete operational problem,
+and over the other candidates because the regulation corpus is public and the domain
+research already exists in the fintech suite's lending design.
+
+## 10. Decisions
+
+Decisions are recorded here with their rationale so they can be revisited without
+re-deriving them.
+
+| Date | Decision | Rationale and alternative |
+|---|---|---|
+| 2026-11-27 | Pilot is lending document compliance | Public corpus, existing domain research; lease compliance and surplus-funds research were the alternatives |
+| 2026-11-27 | Web PWA with FastAPI and SSE; thin CLI | Matches the PWA convention and the field's FastAPI expectation; a CLI-first start was the alternative |
+| 2026-11-27 | Claude API plus Ollama in early iterations; vLLM in iteration 4 | One frontier, one local; adding OpenAI from the start was deferred |
+| 2026-11-27 | Lessons, tutor, tasks and gates; the user writes the key code | Retention over speed; a generate-and-explain mode was the alternative |
+| 2026-11-27 | Python formatted with 4 spaces by ruff; tabs in JS, HTML, CSS | Python should look like the Python other engineers read; the tab convention holds elsewhere |
+| 2026-11-27 | Postgres and Redis run from `compose.yaml`, with environment variables able to point at the local cluster instead | Avoids installing pgvector into the system cluster |
+| 2026-11-27 | Langfuse self-hosted through compose | Zero cost; the cloud service is a configuration change |
+| 2026-11-27 | Pilot scope is adverse action notices and consumer credit disclosures first | Smallest slice with a public corpus; other document types later |

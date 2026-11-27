@@ -1,0 +1,27 @@
+# Backing stores for iterations 2 and 4. Run with `podman compose up -d`
+# (needs podman-compose or docker-compose installed as the provider).
+services:
+  postgres:
+    image: docker.io/pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: assembler
+      POSTGRES_PASSWORD: assembler
+      POSTGRES_DB: assembler
+    ports:
+      - "5433:5432"       # 5433 so the machine's own Postgres 17 on 5432 is untouched
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U assembler"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: docker.io/library/redis:7-alpine
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+
+volumes:
+  pgdata:

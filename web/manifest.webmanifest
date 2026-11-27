@@ -1,0 +1,9 @@
+{
+	"name": "ai-assembler",
+	"short_name": "assembler",
+	"start_url": "/",
+	"display": "standalone",
+	"background_color": "#0000aa",
+	"theme_color": "#0000aa",
+	"icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

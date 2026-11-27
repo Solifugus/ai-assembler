@@ -1,0 +1,34 @@
+# ai-assembler — working notes for agents
+
+Read `docs/design.md` before changing anything. Every iteration begins by updating
+the design document, then the code follows it. Decisions live in the design doc's
+"Decisions" section; record new ones there rather than asking when a sensible default
+exists.
+
+## Conventions
+
+- Python 3.12 via `uv`. Run everything with `uv run …`. Never `pip install`.
+- Python is formatted by ruff (4-space indentation). JS, HTML and CSS use tabs.
+  YAML uses 2 spaces.
+- Dependencies: only the industry tools the curriculum teaches (see design §6) plus the
+  standard library. The PWA has no framework and no build step.
+- Each stage's dependencies are an optional group in `pyproject.toml`; install with
+  `uv sync --extra <group>` only when the iteration that teaches them begins.
+- Logs start with the time, then a short description, then details. Errors are
+  collected and logged; they do not stop the service unless they must.
+- Tests live in `tests/` and are kept for regression. Run `uv run pytest` and
+  `uv run ruff check` before committing.
+- Branch is `master`. Grep for secrets before every push (`make secrets`).
+- Documentation explains what the system is and why, as a comparison against the
+  alternatives, never as a history of how it got there.
+
+## Adding a stage, task, or gate check
+
+Edit `curriculum/stages.yaml`. Stages are data, not code. A lesson lives at
+`docs/lessons/<stage-id>/lesson.md`. Gate check kinds are implemented in
+`src/assembler/pipeline/gates.py`; add a new kind there and document it in the design.
+
+## Teaching contract
+
+The assembler scaffolds and checks. Matthew writes the key code of each task
+himself. Do not complete a task on his behalf unless he asks.

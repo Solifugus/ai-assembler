@@ -1,0 +1,234 @@
+# The five stages every project moves through. Stages are data: the service loads
+# this file at start and the PWA renders it. Paths in gate checks are relative to the
+# target project's root. See docs/design.md §3.
+
+stages:
+  - id: 1-foundation
+    title: Foundation
+    summary: >
+      The seventy percent that carries over from software engineering: a sound
+      asynchronous Python service with a typed API, a streaming endpoint, a relational
+      schema under migration, and tests that run in CI. Nothing model-specific yet;
+      everything later stands on this.
+    lesson: docs/lessons/1-foundation/lesson.md
+    concepts: [python-async, api-architecture, sse, websockets, relational-schema, migrations, testing-in-ci]
+    tasks:
+      - id: service-skeleton
+        title: Stand up the service
+        teaches: [python-async, api-architecture]
+        deliverable: src/<project>/api/app.py
+        description: >
+          A FastAPI application with a health route and one typed resource. Request and
+          response bodies are Pydantic models; nothing is a bare dict.
+      - id: streaming-endpoint
+        title: Add a server-sent events endpoint
+        teaches: [sse]
+        deliverable: src/<project>/api/events.py
+        description: >
+          An event bus inside the process and one SSE route that delivers it. Verify
+          reconnection with curl and in the browser.
+      - id: schema-and-migrations
+        title: Put the schema under migration
+        teaches: [relational-schema, migrations]
+        deliverable: migrations/
+        description: >
+          Tables for the resource in Postgres, created by a migration tool rather than
+          by hand, with an index you can justify.
+      - id: tests-in-ci
+        title: Make the tests run on every push
+        teaches: [testing-in-ci]
+        deliverable: .github/workflows/ci.yml
+        description: Lint and tests in GitHub Actions. A red build blocks the merge.
+    gate:
+      - kind: path_exists
+        path: pyproject.toml
+      - kind: path_exists
+        path: .github/workflows/ci.yml
+      - kind: command
+        run: uv run ruff check
+      - kind: command
+        run: uv run pytest -q
+
+  - id: 2-model-consumption
+    title: Model consumption
+    summary: >
+      Programmatic precision over a non-deterministic model. Every call goes through
+      one provider interface, returns a validated schema, and records tokens, latency
+      and cost. Remote frontier models and local quantized models sit behind the same
+      protocol.
+    lesson: docs/lessons/2-model-consumption/lesson.md
+    concepts: [tokenization, pricing, context-budget, lost-in-the-middle, temperature, top-p, local-models, quantization, structured-outputs, constrained-decoding, llmops]
+    tasks:
+      - id: provider-interface
+        title: Put every model call behind one Provider protocol
+        teaches: [provider-abstraction, pricing, tokenization]
+        deliverable: src/<project>/models/provider.py
+        description: >
+          A protocol with complete, stream, structured and embed. Two implementations:
+          the Claude API and Ollama. Every result carries usage (tokens in and out),
+          latency and computed cost.
+      - id: structured-output
+        title: Force structured output into a Pydantic schema
+        teaches: [structured-outputs, constrained-decoding]
+        deliverable: src/<project>/models/structured.py
+        description: >
+          Use the provider's constrained decoding where it exists, validate with Pydantic
+          in every case, and retry a bounded number of times feeding the validation
+          error back. No regex parsing of model text anywhere in the project.
+      - id: context-budget
+        title: Budget the context window
+        teaches: [context-budget, lost-in-the-middle]
+        deliverable: src/<project>/models/context.py
+        description: >
+          Count tokens before sending, place the most important material at the start
+          and end, and fail clearly when the budget is exceeded instead of truncating
+          silently.
+      - id: local-model
+        title: Serve a quantized model locally and compare
+        teaches: [local-models, quantization, temperature, top-p]
+        deliverable: docs/local-models.md
+        description: >
+          Run the same structured task on Ollama and on the frontier model. Record
+          quality, latency and cost; vary temperature and top-p and note the effect.
+    gate:
+      - kind: path_exists
+        path: src/<project>/models/provider.py
+      - kind: path_exists
+        path: src/<project>/models/structured.py
+      - kind: command
+        run: uv run pytest -q tests/models
+
+  - id: 3-orchestration-retrieval
+    title: Orchestration and retrieval
+    summary: >
+      Multi-step workflows as checkpointed graphs, tools exposed over MCP, and
+      retrieval that is measured rather than assumed: layout-aware and semantic
+      chunking, parent-child chunks, two-pass hybrid search with reranking on
+      Postgres and pgvector.
+    lesson: docs/lessons/3-orchestration-retrieval/lesson.md
+    concepts: [langgraph, checkpoints, mcp, rag, layout-aware-chunking, semantic-chunking, parent-child-chunking, hybrid-retrieval, reranking, pgvector]
+    tasks:
+      - id: workflow-graph
+        title: Express the workflow as a LangGraph graph
+        teaches: [langgraph, checkpoints]
+        deliverable: src/<project>/pipeline/graph.py
+        description: >
+          Nodes for each step, typed state, a checkpointer, and a hard iteration limit
+          on any loop. Resume a run after killing the process.
+      - id: mcp-server
+        title: Expose the tools over MCP
+        teaches: [mcp]
+        deliverable: src/<project>/mcp/server.py
+        description: >
+          Each tool has a typed input and output schema and is idempotent. Drive it from
+          an MCP client that is not your own UI.
+      - id: chunking
+        title: Chunk the corpus by layout, then by meaning
+        teaches: [layout-aware-chunking, semantic-chunking, parent-child-chunking]
+        deliverable: src/<project>/retrieval/chunking.py
+        description: >
+          Split by headings and structure first, then by semantic boundary within a
+          section. Store small child chunks for matching and their parent for context.
+      - id: hybrid-retrieval
+        title: Two-pass hybrid retrieval with reranking
+        teaches: [hybrid-retrieval, reranking, pgvector]
+        deliverable: src/<project>/retrieval/search.py
+        description: >
+          First pass: BM25 and vector search in Postgres, merged. Second pass: a reranker
+          over the candidates. Measure recall at k on a labelled set before and after.
+    gate:
+      - kind: path_exists
+        path: src/<project>/pipeline/graph.py
+      - kind: path_exists
+        path: src/<project>/retrieval/search.py
+      - kind: command
+        run: uv run pytest -q tests/retrieval
+
+  - id: 4-production-scale
+    title: Production scale
+    summary: >
+      A prototype on one machine becomes a service: packaged in a container, run under
+      compose and Kubernetes, fronted by exact and semantic caches, and defended by
+      timeouts, circuit breakers, iteration limits and idempotent tools.
+    lesson: docs/lessons/4-production-scale/lesson.md
+    concepts: [containers, kubernetes, redis, semantic-cache, timeouts, circuit-breaker, iteration-limits, idempotency]
+    tasks:
+      - id: containerize
+        title: Build the image and run it under compose
+        teaches: [containers]
+        deliverable: Containerfile
+        description: A small image, a non-root user, health check, and compose with the stores.
+      - id: kubernetes
+        title: Deploy to a local Kubernetes cluster
+        teaches: [kubernetes]
+        deliverable: deploy/k8s/
+        description: Deployment, Service, ConfigMap and Secret manifests; readiness and liveness probes; run on kind.
+      - id: caching
+        title: Exact and semantic caching in Redis
+        teaches: [redis, semantic-cache]
+        deliverable: src/<project>/cache/semantic.py
+        description: >
+          Exact-match cache first, then a semantic cache keyed by query embedding with a
+          similarity threshold you chose from data. Report the hit rate.
+      - id: safeguards
+        title: Timeouts, circuit breakers, iteration limits, idempotency
+        teaches: [timeouts, circuit-breaker, iteration-limits, idempotency]
+        deliverable: src/<project>/safeguards.py
+        description: >
+          Every outbound call has a timeout; providers sit behind a circuit breaker;
+          every loop is bounded; every tool is idempotent. Prove it with failure injection.
+    gate:
+      - kind: path_exists
+        path: Containerfile
+      - kind: path_exists
+        path: compose.yaml
+      - kind: command
+        run: podman build -q -t gate-check .
+
+  - id: 5-operations
+    title: Operations, evaluation and cost governance
+    summary: >
+      Platform ownership. Three evaluation layers over a golden dataset, judges
+      calibrated against human labels, a CI gate that blocks regressions, traces that
+      break a request into retrieval, rerank, tokens and generation, a model router,
+      and budgets for cost, latency and availability.
+    lesson: docs/lessons/5-operations/lesson.md
+    concepts: [golden-dataset, deterministic-evals, semantic-evals, llm-as-judge, judge-calibration, ci-eval-gate, tracing, model-routing, cost-governance, slas]
+    tasks:
+      - id: golden-dataset
+        title: Build the golden dataset
+        teaches: [golden-dataset]
+        deliverable: evals/golden/
+        description: Labelled inputs and expected outputs that cover the failure modes you have seen, not only the happy path.
+      - id: three-layers
+        title: Three evaluation layers
+        teaches: [deterministic-evals, semantic-evals, llm-as-judge]
+        deliverable: evals/suite.py
+        description: Deterministic checks, semantic similarity scores, and an LLM judge with a strict rubric, using DeepEval or Ragas.
+      - id: judge-calibration
+        title: Calibrate the judge against your own labels
+        teaches: [judge-calibration]
+        deliverable: evals/calibration.md
+        description: Label a sample yourself, measure judge agreement, and record bias and drift checks.
+      - id: ci-gate
+        title: Block regressions in CI
+        teaches: [ci-eval-gate]
+        deliverable: .github/workflows/evals.yml
+        description: Any change that lowers accuracy or faithfulness below threshold fails the build.
+      - id: tracing
+        title: End-to-end traces
+        teaches: [tracing]
+        deliverable: src/<project>/observability.py
+        description: Langfuse or OpenTelemetry traces with spans for retrieval, rerank, generation, and token counts per span.
+      - id: routing-and-budgets
+        title: Model routing and budgets
+        teaches: [model-routing, cost-governance, slas]
+        deliverable: docs/operations.md
+        description: A router that sends easy requests to a small model; cost per transaction, latency budget and availability measured and documented.
+    gate:
+      - kind: path_exists
+        path: evals/golden
+      - kind: path_exists
+        path: .github/workflows/evals.yml
+      - kind: command
+        run: uv run python -m evals.suite --gate

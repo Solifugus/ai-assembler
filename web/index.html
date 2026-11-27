@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>ai-assembler</title>
+	<meta name="theme-color" content="#0000aa">
+	<link rel="manifest" href="/manifest.webmanifest">
+	<link rel="icon" href="/icon.svg" type="image/svg+xml">
+	<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+	<header>
+		<h1>ai-assembler</h1>
+		<nav>
+			<span id="status" class="status" title="event stream">●</span>
+			<span id="version"></span>
+		</nav>
+	</header>
+
+	<main>
+		<section id="projects" class="panel">
+			<h2>Projects</h2>
+			<ul id="project-list" class="list"></ul>
+			<form id="project-form">
+				<input name="name" placeholder="project name" required>
+				<input name="root" placeholder="/absolute/path/to/project" required>
+				<button type="submit">Add</button>
+			</form>
+		</section>
+
+		<section id="stages" class="panel">
+			<h2>Stages</h2>
+			<ol id="stage-list" class="list"></ol>
+		</section>
+
+		<section id="detail" class="panel wide">
+			<h2 id="detail-title">Pick a stage</h2>
+			<div id="detail-summary"></div>
+			<div id="detail-tasks"></div>
+			<div id="detail-gate"></div>
+			<article id="lesson"></article>
+		</section>
+
+		<section id="events" class="panel wide">
+			<h2>Events</h2>
+			<pre id="event-log"></pre>
+		</section>
+	</main>
+
+	<script src="/app.js"></script>
+</body>
+</html>
