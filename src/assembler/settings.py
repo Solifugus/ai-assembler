@@ -4,12 +4,30 @@ Content lives in YAML under curriculum/; everything environment-specific comes f
 environment variables (or a local .env that is never committed). See docs/design.md §7.
 """
 
+import os
 from pathlib import Path
 from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-ROOT = Path(__file__).resolve().parents[2]
+
+def _default_root() -> Path:
+    """The directory holding curriculum/, docs/, migrations/ and web/.
+
+    From a source checkout that is the repository root (two levels above this
+    package). Inside the image the package is installed into the virtualenv and those
+    directories sit in the working directory, /app, so the current directory is used.
+    `ASSEMBLER_ROOT` overrides both.
+    """
+    if env := os.environ.get("ASSEMBLER_ROOT"):
+        return Path(env).resolve()
+    source_root = Path(__file__).resolve().parents[2]
+    if (source_root / "curriculum" / "stages.yaml").is_file():
+        return source_root
+    return Path.cwd()
+
+
+ROOT = _default_root()
 
 
 class Settings(BaseSettings):

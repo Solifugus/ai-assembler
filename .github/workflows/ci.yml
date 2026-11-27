@@ -42,5 +42,6 @@ jobs:
       - run: uv run ruff format --check
       - run: uv run pytest -q
       - run: podman build -q -t ai-assembler:ci .   # the stage 4 gate: the image builds
+      - run: podman run --rm ai-assembler:ci assembler stages   # and it finds its files when installed
   # The evaluation gate (golden dataset, faithfulness and accuracy thresholds) joins
   # this workflow in iteration 5. See docs/design.md §8.

@@ -32,6 +32,7 @@ search:         ## hybrid search over the corpus: make search Q="rank fusion"
 
 image:          ## build the service image with podman
 	podman build --format docker -t localhost/ai-assembler:dev .   # docker format keeps HEALTHCHECK
+	podman run --rm localhost/ai-assembler:dev assembler stages >/dev/null && echo "image runs"
 
 app:            ## run the image beside the stores (compose profile app)
 	podman compose --profile app up -d --build
