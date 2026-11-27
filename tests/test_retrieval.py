@@ -134,6 +134,15 @@ async def test_embedding_failure_leaves_lexical_search(tmp_path):
     hits = await HybridRetriever(index, NoEmbed(), NoReranker(), await ledger()).search("breaker")
     assert len(hits) == 1 and hits[0].dense_rank is None and hits[0].lexical_rank == 1
 
+    # Once an embedder works again, the unchanged document is re-ingested and embedded.
+    report = await Ingester(
+        index, FakeProvider(), await ledger(), roots=[tmp_path], dimensions=64
+    ).run()
+    assert (report.documents, report.unchanged, report.embedded) == (1, 0, 1)
+    assert (
+        await Ingester(index, FakeProvider(), await ledger(), roots=[tmp_path], dimensions=64).run()
+    ).unchanged == 1
+
 
 async def test_llm_reranker_reorders_and_falls_back():
     scores = json.dumps({"scores": [{"passage": 1, "score": 0}, {"passage": 2, "score": 3}]})

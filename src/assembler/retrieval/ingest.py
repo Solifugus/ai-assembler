@@ -123,7 +123,10 @@ class Ingester:
                 title=document_title(text, path.stem),
                 digest=digest(text),
             )
-            if (old := existing.get(key)) and old.digest == doc.digest:
+            old = existing.get(key)
+            # Unchanged text is skipped, unless its embedding failed last time and an
+            # embedder is available now: then it is worth another try.
+            if old and old.digest == doc.digest and (old.embedded or self.embedder is None):
                 report.unchanged += 1
                 continue
             chunks = chunk_document(doc, text)

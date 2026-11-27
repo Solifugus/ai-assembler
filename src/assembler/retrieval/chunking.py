@@ -28,6 +28,7 @@ class Document(BaseModel):
     path: str
     title: str
     digest: str
+    embedded: bool = True  # False from the index when its children carry no embeddings
 
 
 class Chunk(BaseModel):

@@ -99,7 +99,12 @@ class MemoryIndex:
         self._bm25 = None
 
     async def documents(self) -> list[Document]:
-        return sorted(self._documents.values(), key=lambda d: d.path)
+        docs = []
+        for d in sorted(self._documents.values(), key=lambda d: d.path):
+            children = [c for c in self._chunks.values() if c.document_id == d.id and c.parent_id]
+            embedded = not children or any(c.id in self._embeddings for c in children)
+            docs.append(d.model_copy(update={"embedded": embedded}))
+        return docs
 
     async def lexical(self, query: str, k: int) -> list[Scored]:
         bm25, ids = self._lexical_index()
@@ -191,7 +196,14 @@ class PostgresIndex:
     async def documents(self) -> list[Document]:
         async with self._db.connection() as conn:
             rows = await (
-                await conn.execute("SELECT id, path, title, digest FROM documents ORDER BY path")
+                await conn.execute(
+                    "SELECT d.id, d.path, d.title, d.digest, "
+                    "NOT EXISTS (SELECT 1 FROM chunks c WHERE c.document_id = d.id "
+                    "AND c.parent_id IS NOT NULL) "
+                    "OR EXISTS (SELECT 1 FROM chunks c WHERE c.document_id = d.id "
+                    "AND c.embedding IS NOT NULL) AS embedded "
+                    "FROM documents d ORDER BY d.path"
+                )
             ).fetchall()
         return [Document(**r) for r in rows]
 

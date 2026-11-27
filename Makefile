@@ -43,9 +43,11 @@ kind-up:        ## create the kind cluster (needs kind and kubectl installed)
 kind-load:      ## load the local image into the kind cluster
 	podman save localhost/ai-assembler:dev -o /tmp/ai-assembler.tar && kind load image-archive /tmp/ai-assembler.tar --name assembler && rm /tmp/ai-assembler.tar
 
-# The address pods use to reach the host's Ollama: the gateway of the kind network
-# (podman here; docker's is usually 172.17.0.1). Override: make deploy OLLAMA_GATEWAY=10.0.0.5
-OLLAMA_GATEWAY ?= $(shell (podman network inspect kind --format '{{range .Subnets}}{{.Gateway}} {{end}}' 2>/dev/null || docker network inspect kind --format '{{range .IPAM.Config}}{{.Gateway}} {{end}}' 2>/dev/null) | tr ' ' '\n' | grep -E '^[0-9]+\.' | head -1)
+# The address pods use to reach the host's Ollama: what the kind node itself resolves
+# host.containers.internal (podman) or host.docker.internal (docker) to. With rootless
+# podman that is a link-local address, not the network gateway, which only the runtime's
+# own namespace can reach. Override: make deploy OLLAMA_GATEWAY=10.0.0.5
+OLLAMA_GATEWAY ?= $(shell (podman exec assembler-control-plane getent hosts host.containers.internal 2>/dev/null || docker exec assembler-control-plane getent hosts host.docker.internal 2>/dev/null) | awk '{print $$1}' | head -1)
 
 deploy:         ## apply the Kubernetes manifests, pointing ollama-host at the kind network gateway
 	kubectl apply -k deploy/k8s
