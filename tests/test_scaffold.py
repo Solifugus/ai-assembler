@@ -56,6 +56,20 @@ async def test_skeletons_are_copied_with_the_package_substituted(tmp_path):
     assert report.kept == []
 
 
+def test_tool_caches_inside_a_skeleton_are_not_copied(tmp_path):
+    skeletons = make_skeletons(tmp_path)
+    cache = skeletons / "1-t" / "with-skeleton" / ".ruff_cache" / "0.1"
+    cache.mkdir(parents=True)
+    (cache / "blob").write_bytes(b"\x8a\x00binary")
+    (skeletons / "1-t" / "with-skeleton" / "__pycache__").mkdir()
+    (skeletons / "1-t" / "with-skeleton" / "__pycache__" / "x.pyc").write_bytes(b"\x00")
+    project = tmp_path / "project"
+    project.mkdir()
+    stage = stage_with(Task(id="with-skeleton", title="A", deliverable="src/<project>/mod.py"))
+    report = scaffold_sync(stage, project, "demo_app", skeletons)
+    assert sorted(report.created) == ["src/demo_app/mod.py", "tests/test_mod.py"]
+
+
 async def test_existing_files_are_kept(tmp_path):
     skeletons = make_skeletons(tmp_path)
     project = tmp_path / "project"

@@ -36,11 +36,19 @@ def skeleton_dir(skeletons: Path, stage: Stage, task: Task) -> Path:
     return skeletons / stage.id / task.id
 
 
+IGNORED_DIRS = {"__pycache__", ".ruff_cache", ".pytest_cache", ".venv"}
+
+
 def skeleton_files(directory: Path) -> list[Path]:
-    """Every file under a skeleton directory, as paths relative to it, in a stable order."""
+    """Every file under a skeleton directory, as paths relative to it, in a stable order.
+    Tool caches are skipped: a skeleton with its own pyproject.toml attracts them."""
     if not directory.is_dir():
         return []
-    return sorted(p.relative_to(directory) for p in directory.rglob("*") if p.is_file())
+    return sorted(
+        p.relative_to(directory)
+        for p in directory.rglob("*")
+        if p.is_file() and not (set(p.relative_to(directory).parts[:-1]) & IGNORED_DIRS)
+    )
 
 
 def stub(task: Task) -> tuple[Path, str]:
