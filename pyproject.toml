@@ -57,6 +57,9 @@ packages = ["src/assembler"]
 line-length = 100
 target-version = "py312"
 src = ["src", "tests"]
+# The skeletons carry the `<project>` placeholder and are not Python until scaffolded;
+# tests/test_scaffold.py lints them after substitution.
+extend-exclude = ["curriculum/skeletons"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "ASYNC"]
