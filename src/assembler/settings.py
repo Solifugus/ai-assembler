@@ -59,6 +59,9 @@ class Settings(BaseSettings):
     ollama_model: str = "llama3.2:3b"
     ollama_embed_model: str = "nomic-embed-text"
     ollama_num_ctx: int = 8192  # Ollama's default window is too small for grounded prompts
+    # Ollama's default is unbounded; a runaway JSON answer then runs until the context is
+    # full, which is minutes on an 8B model. A tutor answer never needs this many tokens.
+    ollama_num_predict: int = 1536
     structured_max_attempts: int = 3
 
     # Retrieval. The lessons and the design document are always in the corpus;

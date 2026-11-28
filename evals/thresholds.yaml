@@ -1,15 +1,16 @@
 # What the gate requires of a run. A metric the run does not carry is reported as
 # skipped, never as passed. Minimums are "at least"; maximums are "at most"; a
 # 'minimum' metric may also fall at most `regression` below the committed baseline.
-# Values were set from the first runs on llama3.2:3b (see docs/operations.md) and are
-# meant to be raised as the tutor improves.
+# Values are the floor measured on llama3.1:8b (the RTX 3070 machine), with a margin,
+# from the baseline run named in baseline.json; see docs/operations.md. Raise them as the
+# tutor improves, never lower them to make a run pass.
 minimums:
-  deterministic.pass_rate: 0.2   # llama3.2:3b rarely cites, so cites_source fails on most items
-  semantic.similarity: 0.6
-  retrieval.hit_rate: 0.75
-  judge.faithfulness: 0.6
-  judge.correctness: 0.3        # the 3B floor; raise it when a larger model answers
+  deterministic.pass_rate: 0.45   # the 8B model often cites nothing; 0.57 measured
+  semantic.similarity: 0.7        # 0.80 measured
+  retrieval.hit_rate: 0.875       # 8 of 8 measured; one miss allowed
+  judge.faithfulness: 0.8         # 0.90 measured
+  judge.correctness: 0.75         # 0.90 measured
 maximums:
-  latency.p95_ms: 60000
+  latency.p95_ms: 30000           # 6.5 s measured warm; the first call after idle loads the model (~20 s)
   cost.per_question_usd: 0.05
-regression: 0.1
+regression: 0.05

@@ -100,7 +100,8 @@ give hints. You never write the deliverable of a task for the learner: if asked 
 code of a task, explain the approach and the pitfalls instead and say that writing it is \
 the point. Ground your answer in the numbered passages below and cite the passages you \
 draw on by number. Say plainly when the passages do not cover something. Use ordinary \
-prose, no headers, no bullet lists unless listing parallel items.
+prose, no headers, no bullet lists unless listing parallel items. Keep the answer under \
+250 words and make each point once.
 
 # Stage {number}: {title}
 

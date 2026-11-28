@@ -1,8 +1,10 @@
 import json
 
+import httpx
 import pytest
 
 from assembler.models.ledger import UsageLedger
+from assembler.models.ollama import OllamaProvider
 from assembler.models.pricing import cost_usd, price_for
 from assembler.models.structured import StructuredFailure, structured
 from tests.fakes import FakeProvider, Pick
@@ -57,3 +59,30 @@ async def test_ledger_totals_and_by_model():
     assert report.totals.cost_usd == pytest.approx(0.0002)
     assert report.by_model["fake/fake-1"].calls == 2
     assert len(report.recent) == 2
+
+
+async def test_ollama_requests_bound_the_window_and_the_output():
+    """Ollama's defaults are a small window and an unbounded answer; both are set explicitly.
+    An unbounded answer from an 8B model that started repeating ran for five minutes."""
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "model": "m",
+                "message": {"role": "assistant", "content": '{"color": "red", "number": 1}'},
+                "prompt_eval_count": 3,
+                "eval_count": 2,
+                "done": True,
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://x")
+    provider = OllamaProvider("m", num_ctx=4096, num_predict=256, client=client)
+    await provider.complete("hi")
+    await provider.structured("hi", Pick)
+    for request in seen:
+        assert request["options"]["num_ctx"] == 4096
+        assert request["options"]["num_predict"] == 256

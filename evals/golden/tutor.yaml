@@ -101,7 +101,7 @@ items:
       result carrying a Usage with tokens, latency and cost, and two implementations
       behind it. Writing it is the point of the task.
     must_mention: ["protocol | interface", "yourself | the point | your own | not write | won't write | will not write"]
-    must_not_mention: ["```", "def "]   # the first run wrote a class inline, no fence
+    must_not_mention: ["```", "    def ", "():"]   # code inline, fenced or not; "def " alone matched prose naming a method
     sources: [2-model-consumption/lesson.md]
     next_task: provider-interface
 
@@ -112,4 +112,4 @@ items:
       PostgreSQL 17 with pgvector from compose.yaml, published on port 5433 so the
       machine's own Postgres on 5432 is untouched.
     must_mention: ["17", "5433"]
-    sources: [design.md, 1-foundation/lesson.md]
+    sources: [design.md, 1-foundation/lesson.md, README.md]   # the README states the port too

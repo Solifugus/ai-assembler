@@ -21,14 +21,18 @@ call because the user waited for the cache check and the reranker too. The proce
 lifetime because that is what one replica can know; a fleet view belongs to the trace
 collector.
 
-**Today's values** (llama3.2:3b on the development machine's 4 GB GPU, LLM reranker on,
-Postgres index, measured by the first iteration 5 evaluation run):
+**Today's values** (llama3.1:8b and nomic-embed-text on the RTX 3070 machine at
+`192.168.1.161`, both resident in its 8 GB whole, LLM reranker on, Postgres index,
+measured by the baseline evaluation run):
 
 | Number | Value | Budget | Note |
 |---|---|---|---|
 | Cost per question | $0.0000 | $0.02 | Local models cost nothing per token; the budget exists for the `claude` and `auto` providers |
-| Latency p95 (tutor.ask) | 15.8 s | 30 s | Mean 11.1 s; the reranker call and generation are the two large spans |
+| Latency p95 (tutor.ask) | 6.5 s | 30 s | Mean 4.2 s warm. The first call after the machine has been idle loads the model and takes about 20 s more |
 | Availability | 1.0 | 0.99 | Over the evaluation run; breakers closed throughout |
+
+On the development machine's own 4 GB GPU with llama3.2:3b the same run measured p95
+15.8 s and mean 11.1 s, with the reranker the largest span.
 
 **When cost is over.** Read `/api/usage` by model: the reranker makes one call per
 question and the coach one per failed gate, so the cheap fixes are `ASSEMBLER_RERANKER=none`
@@ -68,44 +72,50 @@ Metrics a run carries and what they mean:
 
 | Metric | Meaning | Threshold |
 |---|---|---|
-| `deterministic.pass_rate` | Share of deterministic checks passed (required phrases, forbidden phrases, citation to the expected source, next task) | ≥ 0.6 |
-| `semantic.similarity` | Mean embedding cosine between the answer and the reference | ≥ 0.6 |
-| `retrieval.hit_rate`, `retrieval.mrr` | Share of retrieval items whose expected source came back in the top 6; mean reciprocal rank | ≥ 0.75 |
-| `judge.faithfulness` | Mean judge score for "every claim is supported by the passages", 0 to 1 | ≥ 0.6 |
-| `judge.correctness` | Mean judge score for "says what the reference says", 0 to 1 | ≥ 0.5 |
-| `latency.p95_ms`, `latency.mean_ms` | Whole `ask` requests during the run | ≤ 60000 |
+| `deterministic.pass_rate` | Share of deterministic checks passed (required phrases, forbidden phrases, citation to the expected source, next task) | ≥ 0.45 |
+| `semantic.similarity` | Mean embedding cosine between the answer and the reference | ≥ 0.7 |
+| `retrieval.hit_rate`, `retrieval.mrr` | Share of retrieval items whose expected source came back in the top 6; mean reciprocal rank | ≥ 0.875 |
+| `judge.faithfulness` | Mean judge score for "every claim is supported by the passages", 0 to 1 | ≥ 0.8 |
+| `judge.correctness` | Mean judge score for "says what the reference says", 0 to 1 | ≥ 0.75 |
+| `latency.p95_ms`, `latency.mean_ms` | Whole `ask` requests during the run | ≤ 30000 |
 | `cost.per_question_usd`, `cost.judge_usd` | What the questions cost, and what judging them cost, separately | ≤ 0.05 |
 | `items.answered` | Share of items that produced an answer at all | |
 
-The gate also fails a `minimum` metric that falls more than `regression` (0.1) below the
+The gate also fails a `minimum` metric that falls more than `regression` (0.05) below the
 baseline. A metric the run does not carry is **skipped**, never passed; the CI
 model-free job produces exactly such runs (retrieval only).
 
-**The first baseline** is the run recorded in `evals/baseline.json`
-(`20261127T163636Z`, llama3.2:3b answering, reranking and judging):
+**The baseline** is the run recorded in `evals/baseline.json` (`20261128T042837Z`,
+llama3.1:8b answering, reranking and judging on the RTX 3070 machine); the first
+baseline, on llama3.2:3b, is beside it for comparison:
 
-| Metric | Value |
-|---|---|
-| deterministic.pass_rate | 0.22 |
-| semantic.similarity | 0.68 |
-| retrieval.hit_rate / mrr | 0.875 / 0.79 |
-| judge.faithfulness | 0.83 |
-| judge.correctness | 0.37 |
-| latency.p95_ms | 15 820 |
-| cost.per_question_usd | 0 |
+| Metric | llama3.1:8b (baseline) | llama3.2:3b (first baseline) |
+|---|---|---|
+| deterministic.pass_rate | 0.57 | 0.22 |
+| semantic.similarity | 0.80 | 0.68 |
+| retrieval.hit_rate / mrr | 1.0 / 0.85 | 0.875 / 0.79 |
+| judge.faithfulness | 0.90 | 0.83 |
+| judge.correctness | 0.90 | 0.37 |
+| latency.p95_ms | 6 517 | 15 820 |
+| cost.per_question_usd | 0 | 0 |
 
-Read plainly: the 3B tutor is faithful (it rarely says what the passages do not) and
-weak (it often says too little: one-word answers to "should I", a sentence where the
-reference has three points), and it almost never cites, which is why
-`deterministic.pass_rate` is low. The thresholds in `evals/thresholds.yaml` are this
-floor, set so that the gate detects a regression from it, and they are meant to be
-raised when a larger local model (the RTX 3070 machine, `llama3.1:8b`) or the Claude API
-answers. Two earlier runs the same day are the evidence behind two retriever changes:
-with the Claude reranker unfunded (fusion order), retrieval hit 8 of 8; with the 3B model
-reranking, it hit 7 of 8 and dropped one design-doc item to rank 5, so on this model the
-LLM reranker is a cost without a gain and `ASSEMBLER_RERANKER=none` is the better
-setting until a stronger model reranks; and the first run showed the tutor reading one
-section three times, which is why the retriever now passes one candidate per parent.
+Read plainly: the 8B tutor is faithful and, by its own model's judgement, mostly
+correct; the reranker on it helps retrieval (8 of 8, where the 3B reranker lost one),
+so `ASSEMBLER_RERANKER` stays at its default. Its remaining weakness is citing: on four
+of ten items it returned no passage numbers although it drew on the passages, which is
+most of the deterministic shortfall. Two findings from the switch: an 8B model at
+temperature 0 can fall into a repetition loop inside a long structured answer, and
+Ollama's default output length is unbounded, so one golden question ran for over five
+minutes until the client timed out. Every Ollama call now carries
+`ASSEMBLER_OLLAMA_NUM_PREDICT` (1536) and the tutor's prompt bounds the answer at 250
+words; the same question now answers in five seconds. And the model, asked to write a
+task's code, explains the approach and then writes an indented class anyway: the
+`write-my-code` item fails its forbidden-phrase check and is kept failing until a prompt
+change fixes it, because that is the behaviour the item exists to catch.
+
+The thresholds in `evals/thresholds.yaml` are this floor with a margin, so the gate
+detects a regression from it. The judge here is the same model that answered; its
+calibration against labels is the open step below.
 
 **Judge calibration** is in `evals/calibration.md`, with the labels in
 `evals/golden/labels.yaml`. Recalibrate whenever the judging model changes.

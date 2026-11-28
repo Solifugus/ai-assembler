@@ -11,6 +11,8 @@ data:
   ASSEMBLER_DEFAULT_PROVIDER: ollama
   # Ollama runs on the host; kind nodes reach it through the host gateway alias below,
   # which the Deployment adds as a hostAlias. Change it for a remote Ollama machine.
+  # The host's Ollama through the alias `make deploy` sets; a remote Ollama machine is its
+  # address directly, e.g. http://192.168.1.161:11434 with ASSEMBLER_OLLAMA_MODEL: llama3.1:8b.
   ASSEMBLER_OLLAMA_URL: http://ollama-host:11434
   ASSEMBLER_INGEST_ON_START: "true"
   # Traces stay in the pod (/api/traces) unless an OTLP collector is named here, e.g. a

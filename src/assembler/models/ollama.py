@@ -27,12 +27,14 @@ class OllamaProvider:
         base_url: str = "http://localhost:11434",
         embed_model: str = "nomic-embed-text",
         num_ctx: int = 8192,
+        num_predict: int = 1536,
         timeout_seconds: float = 300,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.model = model
         self.embed_model = embed_model
         self.num_ctx = num_ctx
+        self.num_predict = num_predict
         self._client = client or httpx.AsyncClient(base_url=base_url, timeout=timeout_seconds)
 
     def _usage(self, body: dict, started: float, purpose: str, model: str | None = None) -> Usage:
@@ -56,8 +58,10 @@ class OllamaProvider:
             "stream": stream,
             "think": False,
             # Ollama's default context window (4096 or less) silently truncates a grounded
-            # prompt from the front, which drops the system prompt first.
-            "options": {"num_ctx": self.num_ctx},
+            # prompt from the front, which drops the system prompt first. Its default output
+            # length is unbounded, so a model that starts repeating runs until the window is
+            # full; num_predict turns that into a short, visible failure the retry can act on.
+            "options": {"num_ctx": self.num_ctx, "num_predict": self.num_predict},
         }
 
     async def complete(

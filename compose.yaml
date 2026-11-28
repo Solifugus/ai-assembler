@@ -53,7 +53,8 @@ services:
     environment:
       ASSEMBLER_DATABASE_URL: postgresql://assembler:assembler@postgres:5432/assembler
       ASSEMBLER_REDIS_URL: redis://redis:6379/0
-      ASSEMBLER_OLLAMA_URL: http://host.containers.internal:11434
+      ASSEMBLER_OLLAMA_URL: ${ASSEMBLER_OLLAMA_URL:-http://host.containers.internal:11434}
+      ASSEMBLER_OLLAMA_MODEL: ${ASSEMBLER_OLLAMA_MODEL:-llama3.2:3b}
       ASSEMBLER_DEFAULT_PROVIDER: ${ASSEMBLER_DEFAULT_PROVIDER:-ollama}
       ASSEMBLER_OTLP_ENDPOINT: ${ASSEMBLER_OTLP_ENDPOINT:-}   # http://jaeger:4318 with --profile tracing
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}

@@ -54,4 +54,6 @@ model judging its own answers leans lenient.
 ## Current numbers
 
 Recorded by `uv run assembler evals calibrate` once `labels.yaml` has labels for the
-run it names. Until then the command reports zero labelled items.
+run it names, now the 8B baseline `20261128T042837Z` (judge: llama3.1:8b judging its own
+answers). Until then the command reports zero labelled items. The 3B observations above
+stay as the record of that judge; the 8B judge is calibrated on its own.
