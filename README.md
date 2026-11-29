@@ -11,7 +11,9 @@ It is built with the stack it teaches: FastAPI with server-sent events, Pydantic
 structured outputs, LangGraph, MCP, Postgres with pgvector, Redis, containers,
 DeepEval and Ragas evaluation gates in CI, and Langfuse/OpenTelemetry tracing.
 
-The design document is `docs/design.md`. Read it first.
+The design document is `docs/design.md`. Read it first. `docs/new-project-guide.pdf` is
+the printable walk from an empty repository to five green gates (`make guide` rebuilds it
+from the curriculum).
 
 ## Run it
 

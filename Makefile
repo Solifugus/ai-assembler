@@ -1,4 +1,4 @@
-.PHONY: dev test lint fmt up down scaffold migrate mcp ingest search evals evals-gate evals-baseline calibrate tracing image app kind-up kind-load deploy undeploy kind-down secrets
+.PHONY: dev test lint fmt guide up down scaffold migrate mcp ingest search evals evals-gate evals-baseline calibrate tracing image app kind-up kind-load deploy undeploy kind-down secrets
 
 dev:            ## run the service with reload
 	uv run assembler serve --reload
@@ -11,6 +11,9 @@ lint:           ## ruff check
 
 fmt:            ## ruff format
 	uv run ruff format
+
+guide:          ## rebuild docs/new-project-guide.pdf from the curriculum (reportlab, not a dependency)
+	uv run --with reportlab python scripts/build_guide.py "$(CURDIR)"
 
 up:             ## postgres + redis
 	podman compose up -d
